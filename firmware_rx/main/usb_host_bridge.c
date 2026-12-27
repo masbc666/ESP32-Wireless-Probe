@@ -1,0 +1,409 @@
+#include "usb_host_bridge.h"
+
+#include <string.h>
+
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/stream_buffer.h"
+#include "freertos/task.h"
+#include "usb/cdc_acm_host.h"
+#include "usb/usb_host.h"
+#include "usb/vcp_ch34x.h"
+#include "usb/vcp_cp210x.h"
+#include "usb/vcp_ftdi.h"
+#include "wireless_link.h"
+
+static const char *TAG = "usb_bridge";
+
+#define BRIDGE_BUF_SIZE        8192U
+#define BRIDGE_CHUNK_SIZE      1024U
+#define CREDIT_UNIT            1024U
+
+typedef struct {
+    uint8_t dev_addr;
+    uint16_t vid;
+    uint16_t pid;
+} new_dev_evt_t;
+
+typedef struct {
+    uint8_t cmd;
+    uint16_t len;
+    uint8_t payload[16];
+} ctrl_evt_t;
+
+static volatile bool s_enabled;
+static cdc_acm_dev_hdl_t s_dev_hdl;
+static probe_usb_target_info_t s_target_info;
+static portMUX_TYPE s_info_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static probe_line_coding_t s_cached_lc = {
+    .baud_rate = 115200U,
+    .stop_bits = 0U,
+    .parity = 0U,
+    .data_bits = 8U,
+};
+static probe_line_state_t s_cached_ls = {
+    .dtr = 0U,
+    .rts = 0U,
+};
+static bool s_have_lc;
+static bool s_have_ls;
+
+static StreamBufferHandle_t s_uplink_sb;   /* Target USB -> Wireless -> TX */
+static StreamBufferHandle_t s_downlink_sb; /* TX -> Wireless -> Target USB */
+static QueueHandle_t s_new_dev_q;
+static QueueHandle_t s_ctrl_q;
+
+static uint8_t compute_credits(void)
+{
+    if (!s_downlink_sb) {
+        return 0U;
+    }
+    const size_t free_b = xStreamBufferSpacesAvailable(s_downlink_sb);
+    const size_t c = free_b / CREDIT_UNIT;
+    return (c > 255U) ? 255U : (uint8_t)c;
+}
+
+static void set_target_info(bool connected, uint8_t drv, uint16_t vid, uint16_t pid, const char *label)
+{
+    probe_usb_target_info_t info = {0};
+    info.connected = connected ? 1U : 0U;
+    info.driver_type = drv;
+    info.vid = vid;
+    info.pid = pid;
+    if (label) {
+        strncpy(info.label, label, sizeof(info.label) - 1U);
+    }
+    portENTER_CRITICAL(&s_info_mux);
+    s_target_info = info;
+    portEXIT_CRITICAL(&s_info_mux);
+    (void)wl_sys_send_target_status(&info);
+}
+
+void usb_host_bridge_get_target_info(probe_usb_target_info_t *out)
+{
+    if (!out) {
+        return;
+    }
+    portENTER_CRITICAL(&s_info_mux);
+    *out = s_target_info;
+    portEXIT_CRITICAL(&s_info_mux);
+}
+
+void usb_host_bridge_set_enabled(bool enabled)
+{
+    s_enabled = enabled;
+    if (!enabled) {
+        xStreamBufferReset(s_uplink_sb);
+        xStreamBufferReset(s_downlink_sb);
+    }
+}
+
+uint8_t usb_host_bridge_on_downlink_data(const uint8_t *data, uint16_t len)
+{
+    if (s_enabled && s_downlink_sb && data && len > 0U) {
+        (void)xStreamBufferSend(s_downlink_sb, data, len, 0);
+    }
+    return compute_credits();
+}
+
+uint8_t usb_host_bridge_get_credits(void)
+{
+    return compute_credits();
+}
+
+bool usb_host_bridge_on_ctrl(uint8_t cmd, const uint8_t *payload, uint16_t len)
+{
+    if (!s_ctrl_q || len > sizeof(((ctrl_evt_t *)0)->payload)) {
+        return false;
+    }
+    ctrl_evt_t evt = {
+        .cmd = cmd,
+        .len = len,
+    };
+    if (len > 0U && payload) {
+        memcpy(evt.payload, payload, len);
+    }
+    return xQueueSend(s_ctrl_q, &evt, 0) == pdTRUE;
+}
+
+static bool cdc_rx_cb(const uint8_t *data, size_t data_len, void *user_arg)
+{
+    (void)user_arg;
+    if (!s_enabled || !s_uplink_sb || data_len == 0U) {
+        return true;
+    }
+    const size_t written = xStreamBufferSend(s_uplink_sb, data, data_len, 0);
+    return (written == data_len);
+}
+
+static void cdc_event_cb(const cdc_acm_host_dev_event_data_t *event, void *user_ctx)
+{
+    (void)user_ctx;
+    if (event->type == CDC_ACM_HOST_DEVICE_DISCONNECTED) {
+        ESP_LOGI(TAG, "Target USB serial disconnected");
+        cdc_acm_dev_hdl_t h = s_dev_hdl;
+        s_dev_hdl = NULL;
+        if (h) {
+            (void)cdc_acm_host_close(h);
+        }
+        set_target_info(false, PROBE_USB_DRV_NONE, 0, 0, "NO TARGET");
+    } else if (event->type == CDC_ACM_HOST_ERROR) {
+        ESP_LOGW(TAG, "Target USB error=%d", event->data.error);
+    }
+}
+
+static void new_usb_dev_cb(usb_device_handle_t usb_dev)
+{
+    const usb_device_desc_t *desc = NULL;
+    usb_device_info_t info = {0};
+    if (usb_host_get_device_descriptor(usb_dev, &desc) != ESP_OK || !desc) {
+        return;
+    }
+    if (desc->bDeviceClass == 0x09) {
+        ESP_LOGI(TAG, "USB HUB attached VID=%04X PID=%04X", desc->idVendor, desc->idProduct);
+        return;
+    }
+    (void)usb_host_device_info(usb_dev, &info);
+    new_dev_evt_t evt = {
+        .dev_addr = info.dev_addr,
+        .vid = desc->idVendor,
+        .pid = desc->idProduct,
+    };
+    (void)xQueueSend(s_new_dev_q, &evt, 0);
+}
+
+static void apply_cached_settings(cdc_acm_dev_hdl_t h)
+{
+    if (!h) {
+        return;
+    }
+    if (s_have_lc) {
+        cdc_acm_line_coding_t lc = {
+            .dwDTERate = s_cached_lc.baud_rate,
+            .bCharFormat = s_cached_lc.stop_bits,
+            .bParityType = s_cached_lc.parity,
+            .bDataBits = s_cached_lc.data_bits,
+        };
+        (void)cdc_acm_host_line_coding_set(h, &lc);
+    }
+    if (s_have_ls) {
+        (void)cdc_acm_host_set_control_line_state(h, s_cached_ls.dtr != 0U, s_cached_ls.rts != 0U);
+    }
+}
+
+static void try_open_device(const new_dev_evt_t *evt)
+{
+    if (s_dev_hdl != NULL) {
+        return;
+    }
+
+    const cdc_acm_host_device_config_t dcfg = {
+        .connection_timeout_ms = 1000,
+        .out_buffer_size = 512,
+        .in_buffer_size = 512,
+        .event_cb = cdc_event_cb,
+        .data_cb = cdc_rx_cb,
+        .user_arg = NULL,
+    };
+
+    cdc_acm_dev_hdl_t h = NULL;
+    uint8_t drv = PROBE_USB_DRV_NONE;
+    const char *label = "UNKNOWN";
+    esp_err_t err = ESP_ERR_NOT_FOUND;
+
+    if (evt->vid == NANJING_QINHENG_MICROE_VID &&
+        (evt->pid == CH340_PID || evt->pid == CH340_PID_1 || evt->pid == CH341_PID)) {
+        err = ch34x_vcp_open(evt->pid, 0, &dcfg, &h);
+        drv = PROBE_USB_DRV_CH34X;
+        label = "CH34x";
+    } else if (evt->vid == SILICON_LABS_VID) {
+        err = cp210x_vcp_open(evt->pid, 0, &dcfg, &h);
+        drv = PROBE_USB_DRV_CP210X;
+        label = "CP210x";
+    } else if (evt->vid == FTDI_VID) {
+        err = ftdi_vcp_open(evt->pid, 0, &dcfg, &h);
+        drv = PROBE_USB_DRV_FTDI;
+        label = "FTDI";
+    } else {
+        /* Standard CDC-ACM: ESP32 native USB-Serial/JTAG (303A:1001), CH343 (1A86:55D3), etc. */
+        const uint8_t intf_try[] = {0, 1, 2};
+        for (size_t i = 0; i < sizeof(intf_try); i++) {
+            const cdc_acm_host_open_config_t ocfg = {
+                .vid = evt->vid,
+                .pid = evt->pid,
+                .interface_idx = intf_try[i],
+                .dev_addr = evt->dev_addr,
+                .connection_timeout_ms = 500,
+                .out_buffer_size = 512,
+                .in_buffer_size = 512,
+                .event_cb = cdc_event_cb,
+                .data_cb = cdc_rx_cb,
+                .user_arg = NULL,
+            };
+            err = cdc_acm_host_open(&ocfg, &h);
+            if (err == ESP_OK) {
+                break;
+            }
+        }
+        drv = PROBE_USB_DRV_CDC;
+        if (evt->vid == 0x303AU && evt->pid == 0x1001U) {
+            label = "ESP-USB";
+        } else if (evt->vid == 0x1A86U && evt->pid == 0x55D3U) {
+            label = "CH343";
+        } else {
+            label = "CDC-ACM";
+        }
+    }
+
+    if (err == ESP_OK && h) {
+        s_dev_hdl = h;
+        apply_cached_settings(h);
+        ESP_LOGI(TAG, "Opened target USB serial: %s (VID=%04X PID=%04X)", label, evt->vid, evt->pid);
+        set_target_info(true, drv, evt->vid, evt->pid, label);
+    } else {
+        ESP_LOGW(TAG, "Unsupported/open-failed USB device VID=%04X PID=%04X: %s",
+                 evt->vid, evt->pid, esp_err_to_name(err));
+    }
+}
+
+static void handle_ctrl_evt(const ctrl_evt_t *evt)
+{
+    if (evt->cmd == WL_CDC_CTRL_LINE_CODING && evt->len >= sizeof(probe_line_coding_t)) {
+        memcpy(&s_cached_lc, evt->payload, sizeof(s_cached_lc));
+        s_have_lc = true;
+        if (s_dev_hdl) {
+            /* Drain pending downlink bytes BEFORE changing baud rate (barrier semantics) */
+            uint8_t tmp[256];
+            size_t n;
+            while ((n = xStreamBufferReceive(s_downlink_sb, tmp, sizeof(tmp), 0)) > 0) {
+                (void)cdc_acm_host_data_tx_blocking(s_dev_hdl, tmp, n, 200);
+            }
+            cdc_acm_line_coding_t lc = {
+                .dwDTERate = s_cached_lc.baud_rate,
+                .bCharFormat = s_cached_lc.stop_bits,
+                .bParityType = s_cached_lc.parity,
+                .bDataBits = s_cached_lc.data_bits,
+            };
+            (void)cdc_acm_host_line_coding_set(s_dev_hdl, &lc);
+        }
+    } else if (evt->cmd == WL_CDC_CTRL_LINE_STATE && evt->len >= sizeof(probe_line_state_t)) {
+        memcpy(&s_cached_ls, evt->payload, sizeof(s_cached_ls));
+        s_have_ls = true;
+        if (s_dev_hdl) {
+            (void)cdc_acm_host_set_control_line_state(s_dev_hdl,
+                                                      s_cached_ls.dtr != 0U,
+                                                      s_cached_ls.rts != 0U);
+        }
+    } else if (evt->cmd == WL_CDC_CTRL_SEND_BREAK && evt->len >= 2U) {
+        const uint16_t dur = (uint16_t)evt->payload[0] | ((uint16_t)evt->payload[1] << 8);
+        if (s_dev_hdl) {
+            (void)cdc_acm_host_send_break(s_dev_hdl, dur ? dur : 100);
+        }
+    }
+}
+
+static void usb_lib_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        uint32_t flags = 0;
+        const esp_err_t err = usb_host_lib_handle_events(portMAX_DELAY, &flags);
+        if (err != ESP_OK) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+    }
+}
+
+static void bridge_downlink_task(void *arg)
+{
+    (void)arg;
+    uint8_t buf[512];
+    new_dev_evt_t dev_evt;
+    ctrl_evt_t ctrl_evt;
+    uint8_t last_credits = 255U;
+
+    for (;;) {
+        while (xQueueReceive(s_new_dev_q, &dev_evt, 0) == pdTRUE) {
+            try_open_device(&dev_evt);
+        }
+        while (xQueueReceive(s_ctrl_q, &ctrl_evt, 0) == pdTRUE) {
+            handle_ctrl_evt(&ctrl_evt);
+        }
+
+        const size_t n = xStreamBufferReceive(s_downlink_sb, buf, sizeof(buf), pdMS_TO_TICKS(10));
+        if (n > 0U && s_enabled && s_dev_hdl) {
+            (void)cdc_acm_host_data_tx_blocking(s_dev_hdl, buf, n, 250);
+            const uint8_t c = compute_credits();
+            if (last_credits <= 1U && c >= 4U) {
+                (void)wl_sys_send_credit_update(c);
+            }
+            last_credits = c;
+        }
+    }
+}
+
+static void bridge_uplink_task(void *arg)
+{
+    (void)arg;
+    static uint8_t buf[BRIDGE_CHUNK_SIZE];
+    for (;;) {
+        size_t got = xStreamBufferReceive(s_uplink_sb, buf, sizeof(buf), pdMS_TO_TICKS(50));
+        if (got == 0U || !s_enabled) {
+            continue;
+        }
+        /* Short coalescing window (2ms) to pack high-rate UART logs into larger frames */
+        while (got < sizeof(buf)) {
+            const size_t more = xStreamBufferReceive(s_uplink_sb, &buf[got],
+                                                     sizeof(buf) - got, pdMS_TO_TICKS(2));
+            if (more == 0U) {
+                break;
+            }
+            got += more;
+        }
+        (void)wl_cdc_send_data(buf, (uint16_t)got, 500);
+    }
+}
+
+esp_err_t usb_host_bridge_init(void)
+{
+    s_uplink_sb = xStreamBufferCreate(BRIDGE_BUF_SIZE, 1);
+    s_downlink_sb = xStreamBufferCreate(BRIDGE_BUF_SIZE, 1);
+    s_new_dev_q = xQueueCreate(8, sizeof(new_dev_evt_t));
+    s_ctrl_q = xQueueCreate(16, sizeof(ctrl_evt_t));
+    if (!s_uplink_sb || !s_downlink_sb || !s_new_dev_q || !s_ctrl_q) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    set_target_info(false, PROBE_USB_DRV_NONE, 0, 0, "NO TARGET");
+
+    const usb_host_config_t host_cfg = {
+        .skip_phy_setup = false,
+        .intr_flags = ESP_INTR_FLAG_LEVEL1,
+    };
+    esp_err_t err = usb_host_install(&host_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "usb_host_install failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    const cdc_acm_host_driver_config_t cdc_cfg = {
+        .driver_task_stack_size = 4096,
+        .driver_task_priority = 13,
+        .xCoreID = 0,
+        .new_dev_cb = new_usb_dev_cb,
+    };
+    err = cdc_acm_host_install(&cdc_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "cdc_acm_host_install failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    xTaskCreatePinnedToCore(usb_lib_task, "usb_lib", 4096, NULL, 15, NULL, 0);
+    xTaskCreatePinnedToCore(bridge_downlink_task, "cdc_dl", 4096, NULL, 12, NULL, 0);
+    xTaskCreatePinnedToCore(bridge_uplink_task, "cdc_ul", 4096, NULL, 11, NULL, 0);
+
+    ESP_LOGI(TAG, "USB Host bridge ready (CDC-ACM, CH34x, CP210x, FTDI, HUB)");
+    return ESP_OK;
+}

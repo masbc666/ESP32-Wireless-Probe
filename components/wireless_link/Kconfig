@@ -1,0 +1,16 @@
+menu "Wireless Probe Link Configuration"
+
+    config WL_ESPNOW_CHANNEL
+        int "ESP-NOW fixed Wi-Fi channel"
+        range 1 14
+        default 6
+
+    config WL_TX_STA_MAC
+        string "Transmitter Wi-Fi STA MAC (AA:BB:CC:DD:EE:FF)"
+        default "B4:3A:45:34:22:90"
+
+    config WL_RX_STA_MAC
+        string "Receiver Wi-Fi STA MAC (AA:BB:CC:DD:EE:FF)"
+        default "B4:3A:45:BA:22:C4"
+
+endmenu

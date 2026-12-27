@@ -1,0 +1,164 @@
+# ESP32-S3 Wireless Probe — 需求分析与架构设计报告
+
+> 版本：v3.0（ESP-IDF 6.1.1 全量重写）  
+> 日期：2026-12-28  
+> 仓库：`e:\ESP32IDF\esp32wirelessprobe`
+
+---
+
+## 1. 项目目标
+
+基于两块自制 ESP32-S3 开发板重写一套干净、稳定、可维护的无线烧录调试工具，完整支持：
+
+1. **SWD 调试/烧录**（CMSIS-DAP v2，兼容 Keil / OpenOCD / pyOCD）
+2. **JTAG 调试/烧录**（CMSIS-DAP v2，完整实现 `DAP_JTAG_Sequence` / `Configure` / `IDCODE` 及 ARM JTAG-DP 传输）
+3. **USB ISP 串口烧录透传**（接收端 USB-A 母座插入目标 ESP32 或串口开发板，发射端向 PC 枚举标准 CDC-ACM 虚拟串口，透传数据与波特率/DTR/RTS 控制信号）
+
+**核心工作模式决策**：
+- 发射机使用 **CherryUSB 1.6.1** USB Device 协议栈。
+- **DAP/JTAG 模式与 USB ISP 透传模式互斥**，不以复合设备同时存在：
+  - 通过发射机触摸屏按钮切换，保存至 NVS 后同步通知接收机并自动重启重新枚举对应 USB 身份：
+    - `DAP/JTAG` 模式：VID `0x0D28` / PID `0x0204`（MS OS 1.0 WinUSB，CMSIS-DAP v2）
+    - `USB ISP` 模式：VID `0x303A` / PID `0x8301`（纯 CDC-ACM，Windows 原生 `usbser.sys`）
+  - 独立 VID/PID 确保 Windows 驱动绑定永不冲突。
+
+---
+
+## 2. 硬件规格（已实机验证）
+
+通过 `esptool flash-id` 在实机上确认双板参数：
+
+| 角色 | 串口 | 芯片 | Flash | PSRAM | Wi-Fi STA MAC |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **发射机 (TX)** | `COM6` | ESP32-S3 (QFN56 v0.2) | **8MB Embedded Quad (GD)** | **无** | `B4:3A:45:34:22:90` |
+| **接收机 (RX)** | `COM5` | ESP32-S3 (QFN56 v0.2) | **8MB Embedded Quad (GD)** | **无** | `B4:3A:45:BA:22:C4` |
+
+> 说明：本封装芯片本身不支持 Octal PSRAM，工程显式禁用 `CONFIG_SPIRAM`，Flash 配置为 `8MB` + `partitions_singleapp_large.csv`。
+
+### 2.1 发射机引脚表（依据 `hardware/发射机SCH_Schematic1_2026-12-28.pdf`）
+
+| 模块 | 信号 | ESP32-S3 GPIO | 说明 |
+| :--- | :--- | :--- | :--- |
+| USB Device | `D-` / `D+` | `IO19` / `IO20` | 经 CH334F Hub Port 2，运行 CherryUSB 1.6.1 |
+| Console UART0 | `TX` / `RX` | `IO43` / `IO44` | 经 CH343P（Hub Port 1）+ 自动下载 |
+| LCD (I80 8-bit) | `D0..D7` | `IO35..IO42` | 1.47" ST7789 (172×320, 横屏 320×172, gap `(0,34)`, 反色) |
+| LCD 控制 | `RST` / `WR` / `RS(DC)` / `CS` / `TE` | `IO10` / `IO11` / `IO12` / `IO13` / `IO21` | 背光硬件常亮（R7=4.7Ω 直连 3V3），无 BL GPIO |
+| 触摸 (CST816D) | `INT` / `RST` / `SDA` / `SCL` | `IO14` / `IO15` / `IO16` / `IO17` | I2C 400kHz, 地址 `0x15`, `INT` 上升沿触发 |
+
+**触摸/显示优化**：
+- I80 写时钟 `20 MHz`，使用 `esp_lcd_i80_alloc_draw_buffer` 分配 DMA 对齐内部缓冲。
+- CST816D 独立触摸任务响应上升沿中断，读取 `0x02` 起 7 字节，提高轮询响应速度并缩短释放超时至 `120 ms`。
+
+### 2.2 接收机引脚表（依据 `hardware/接收机SCH_Schematic2_2026-12-28.pdf`）
+
+| 模块 | 信号 | ESP32-S3 GPIO | 说明 |
+| :--- | :--- | :--- | :--- |
+| Console UART0 | `TX` / `RX` | `IO43` / `IO44` | Type-C `USB1` → CH343P + 自动下载 |
+| USB Host (`USB2`) | `OTG_D-` / `OTG_D+` | `IO19` / `IO20` | USB-A 母座（丝印 `USB ISP`），接入目标开发板 |
+| SWD (`H2` 10/11/12) | `SWDIO` / `SWCLK` / `nRST` | `IO33` / `IO34` / `IO48` | 全线 BAV99DW 钳位保护 |
+| JTAG (`H2` 4~8) | `TCK` / `TDI` / `TDO` / `TMS` / `TRST` | `IO38` / `IO39` / `IO40` / `IO41` / `IO42` | 与 SWD **物理分离**，`nRST` 共用 `IO48` |
+
+> **关键约束**：ESP32-S3 上电默认将 `IO39..IO42` 复用为内部芯片 JTAG（MTCK/MTDO/MTDI/MTMS）。接收机初始化时**必须**显式调用 `gpio_reset_pin()` 解除内部 JTAG 复用，并关闭 `CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG`。  
+> 此外，上述 8 个调试引脚全部 `>= 32`（同属 GPIO Bank 1），底层可使用 `GPIO.out1_w1ts` / `out1_w1tc` / `enable1_w1ts` / `enable1_w1tc` / `in1` 直接寄存器高速翻转。
+
+---
+
+## 3. 软件环境与组件（ESP-IDF 6.1.1）
+
+- **IDF 路径**：`C:\Users\masbc\.espressif\v6.1.1\esp-idf`
+- **构建入口**：`tools/idf61.ps1`（自动加载 v6.1.1 环境并补全 `xtensa-esp-elf\esp-15.2.0_20251204` 与 `xtensa-esp-elf-gdb\17.1_20260402` PATH）
+- **组件依赖（本地缓存均已齐备）**：
+  - 发射机：`cherry-embedded/cherryusb == 1.6.1`、`lvgl/lvgl == 9.6.0`
+  - 接收机：`espressif/usb ^1.6.1`、`espressif/usb_host_cdc_acm ^2.4.1`、`espressif/usb_host_ch34x_vcp ^2.2.1`、`espressif/usb_host_cp210x_vcp ^2.2.0`、`espressif/usb_host_ftdi_vcp ^2.1.1`
+
+---
+
+## 4. 无线协议 v3 设计（`components/wireless_link`）
+
+基于 ESP-NOW v2 长帧（`ESP_NOW_MAX_DATA_LEN_V2 = 1470` 字节），统一帧结构：
+
+```text
+Offset  Len  Field
+0       2    magic    "WP" (0x57, 0x50)
+2       1    ver      0x03
+3       1    channel  0x01=SYS, 0x02=DAP, 0x03=CDC_DATA, 0x04=CDC_CTRL, 0x10=ACK
+4       1    flags    bit0=ABORT_FASTPATH, bit1=REQ_ACK, bit2=STATUS_ERR
+5       1    seq      方向内递增序号（响应/ACK 回显请求 seq）
+6       1    gen      会话代（DAP USB 会话代 / CDC 连接代）
+7       2    len      payload 长度（LE，0..1024）
+9       N    payload  显式长度二进制数据
+9+N     4    crc32    IEEE CRC32（LE，覆盖 offset 0..8+N）
+```
+
+总开销仅 13 字节，1024B payload 整帧 1037B < 1470B（编译期 `_Static_assert` 校验）。
+
+### 4.1 关键可靠性原则
+1. **接收回调零阻塞**：`esp_now_recv_cb` 内绝不调用 `vTaskDelay` 或 `malloc`；单次非阻塞 ACK 使用栈上小缓冲发送。
+2. **CH_SYS（系统通道）**：
+   - `SYS_PING` / `SYS_PONG`：发射机每秒心跳探测，接收机回复 RSSI、当前模式、目标 USB 接入状态（VID/PID/芯片标签）。
+   - `SYS_SET_MODE`：发射机切换模式时发送并确认，接收机切换 DAP 执行/USB Host 转发开关。
+3. **CH_DAP（CMSIS-DAP 事务通道）**：
+   - 请求-响应严格 `(seq, gen)` 双回显，彻底拦截迟到脏响应。
+   - 接收机维护 `(seq, gen, crc)` 去重保护 + 1024B 上次响应静态缓存，重传请求直接补发缓存响应（近似 exactly-once）。
+   - `DAP_TransferAbort` 置 `FLAGS_ABORT_FASTPATH`，接收回调直接触发原子中止回调，不入队排队。
+4. **CH_CDC_DATA / CH_CDC_CTRL（USB ISP 透传通道）**：
+   - **数据面**：短窗合包（≤1024B）+ 序号确认重传 + 接收端按 `seq` 去重 + **ACK 携带接收信用（credits）** 实现端到端反压流控，零丢字节。
+   - **控制面**：可靠 ACK 传输 `SET_LINE_CODING`、`SET_CONTROL_LINE_STATE`（DTR/RTS）、`SEND_BREAK`；发控制帧前先冲刷待发数据缓冲，确保切波特率 Barrier 顺序。
+
+---
+
+## 5. 仓库目录结构
+
+```text
+esp32wirelessprobe/
+├── .gitignore
+├── README.md
+├── docs/
+│   └── REQUIREMENTS_AND_DESIGN.md
+├── hardware/                       # 原理图 PDF、Layout、实物照
+├── tools/
+│   └── idf61.ps1                   # ESP-IDF 6.1.1 + xtensa 构建助手
+├── components/                     # 双端共享组件（零重复拷贝）
+│   ├── board_config/               # 引脚真值与共享类型
+│   ├── dap_common/                 # CMSIS-DAP v2 常量与包长解析器
+│   └── wireless_link/              # ESP-NOW v2 多通道传输层 v3
+├── firmware_tx/                    # 发射机 (CherryUSB + I80 LCD + CST816D + LVGL 9.6)
+└── firmware_rx/                    # 接收机 (SWD/JTAG 高速引擎 + USB Host CDC/VCP)
+```
+
+---
+
+## 6. 验收清单
+
+1. **构建验收**：`firmware_rx` 与 `firmware_tx` 在 ESP-IDF 6.1.1 下均零错误编译通过，Flash=8MB，PSRAM=Disabled。
+2. **实机启动验收**：烧录 `COM5`（RX）与 `COM6`（TX）后，串口日志确认无重启/panic，接收机已解绑 `IO39..42` 内部 JTAG，发射机 ST7789 I80 + CST816D + LVGL 9.6 + CherryUSB 1.6.1 正常启动。
+3. **无线链路验收**：TX 与 RX 自动完成 ESP-NOW `SYS_PING`/`SYS_PONG` 通信并报告有效 RSSI。
+4. **USB 枚举验收**：Windows 主机识别发射机当前模式对应的 USB 设备（默认 `DAP/JTAG` 模式为 `VID_0D28&PID_0204`）。
+5. **交互与透传验收**：触摸切换模式后重启枚举 `VID_303A&PID_8301` CDC 串口；接收机插入 ESP32/CH34x/CP210x/FTDI 开发板时自动识别并上报目标信息，支持波特率/DTR/RTS 透传及重枚举恢复。
+
+---
+
+## 7. 实机验证与性能结果（2026-12-28）
+
+### 7.1 构建与启动验证（ESP-IDF v6.1.1）
+- **接收机 (`COM5`)**：`wireless_probe_rx.bin` = `0xd1b50`（859 KB，分区剩余 44%），8MB Flash DIO，240MHz，无 PSRAM；启动日志确认 `IO39..42` 内部 JTAG 已显式解绑、ESP-NOW v2 就绪、USB Host 透传桥就绪。
+- **发射机 (`COM6`)**：`wireless_probe_tx.bin` = `0x12eca0`（约 1.24 MB，分区剩余 19%），8MB Flash DIO，240MHz，无 PSRAM；启动日志确认 ST7789 I80 (320×172, 20MHz)、CST816D (I2C 400kHz, addr `0x15`, POSEDGE)、LVGL 9.6.0、ESP-NOW v2、CherryUSB 1.6.1 全部就绪。
+- **Windows USB 枚举**：`ESP32S3 Wireless DAP`（`USB\VID_0D28&PID_0204\B43A45342290`，状态 `OK`）。
+
+### 7.2 实机问题修复记录
+- **Full-Speed USB OUT 流水线粘包**：当 `usbd_ep_start_read(..., 1024)` 开启时，DWC2 会把 OpenOCD 流水线中恰好为 64B 倍数的 OUT 包拼接在一起。已修复为**始终按 `64B`（FS MPS）读取**，并用 `dap_measure_request()` 实时切帧；同时将 `ID_DAP_Disconnect` 会话状态重置移至任务上下文执行。
+
+### 7.3 STM32G474 无线 SWD 端到端实测（OpenOCD 0.12.0）
+- **识别信息**：SWD DPIDR `0x2ba01477`、Cortex-M4 r0p1、Device IDCODE `0x20036469`（STM32G47/G48xx）、RDP Level 0、512 KiB Dual-Bank Flash。
+- **UID (`0x1FFF7590`)**：`002e002d 4e315001 20353641`
+- **4000 kHz 无线 SWD 测速（零错误）**：
+  - 64 KiB SRAM 写入 (`load_image 0x20004000`)：`1.881 s`（**`34.031 KiB/s`**）
+  - 64 KiB SRAM 校验 (`verify_image 0x20004000`)：`0.598 s`（**`106.976 KiB/s`**）
+  - 64 KiB Flash 读回 (`dump_image 0x08000000`)：`2.539 s`（**`25.208 KiB/s`**）
+  - 2000 kHz 与 4000 kHz 读回 SHA-256 完全一致：`409bc69b26687ed1`
+
+### 7.4 待人工实机复测项
+- 触摸屏实际点按切换 `DAP/JTAG` ↔ `USB ISP` 模式后 Windows `0x303A:0x8301` CDC 枚举与 `FLIP` 方向确认。
+- 接收机 `USB2` 口插入目标 ESP32 开发板（原生 USB-Serial/JTAG 及 CH340/CH343/CP2102）进行 `esptool` 烧录与串口监控实测。
+- 目标板 JTAG 接口（`IO38..42`）连接实测。
+

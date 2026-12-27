@@ -1,0 +1,25 @@
+# Build & Flash artifacts
+build/
+**/build/
+managed_components/
+**/managed_components/
+dependencies.lock
+**/dependencies.lock
+sdkconfig
+**/sdkconfig
+sdkconfig.old
+**/sdkconfig.old
+*.bak
+*.bin
+*.elf
+*.map
+
+# OS / Editor
+.DS_Store
+._*
+Thumbs.db
+.vscode/
+.clangd
+compile_commands.json
+__pycache__/
+*.pyc

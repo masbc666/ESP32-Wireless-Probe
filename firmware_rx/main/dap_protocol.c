@@ -136,15 +136,18 @@ static uint16_t cmd_connect(const uint8_t *req, uint16_t req_len, uint8_t *resp,
     }
     resp[0] = ID_DAP_Connect;
     if (port == DAP_PORT_SWD) {
+        s_transfer_abort = false;
         s_active_port = DAP_PORT_SWD;
         dap_gpio_setup_swd();
         resp[1] = DAP_PORT_SWD;
     } else if (port == DAP_PORT_JTAG) {
+        s_transfer_abort = false;
         s_active_port = DAP_PORT_JTAG;
         s_jcfg.cur_ir = 0xFFU;
         dap_gpio_setup_jtag();
         resp[1] = DAP_PORT_JTAG;
     } else {
+        s_transfer_abort = false;
         s_active_port = DAP_PORT_DISABLED;
         dap_gpio_disable_all();
         resp[1] = DAP_PORT_DISABLED;
@@ -632,6 +635,11 @@ void dap_protocol_disable_port(void)
 void dap_protocol_abort_transfer(void)
 {
     s_transfer_abort = true;
+}
+
+void dap_protocol_clear_abort(void)
+{
+    s_transfer_abort = false;
 }
 
 bool dap_protocol_abort_requested(void)

@@ -1,5 +1,9 @@
+#include <string.h>
+
 #include "app_settings.h"
 #include "app_state.h"
+#include "display_i80.h"
+#include "driver/uart.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
@@ -24,6 +28,46 @@ static void on_mode_switch_requested(probe_mode_t next_mode)
 {
     s_switch_target = next_mode;
     s_switch_req = true;
+}
+
+static void console_cmd_task(void *arg)
+{
+    (void)arg;
+    (void)uart_driver_install(UART_NUM_0, 512, 0, 0, NULL, 0);
+    char line[64];
+    size_t pos = 0;
+
+    for (;;) {
+        uint8_t ch = 0;
+        if (uart_read_bytes(UART_NUM_0, &ch, 1, pdMS_TO_TICKS(50)) <= 0) {
+            continue;
+        }
+        if (ch == '\r' || ch == '\n') {
+            if (pos == 0) continue;
+            line[pos] = '\0';
+            pos = 0;
+            if (strcmp(line, "MODE ISP") == 0) {
+                app_state_set_switching(true);
+                on_mode_switch_requested(PROBE_MODE_USB_ISP);
+            } else if (strcmp(line, "MODE DAP") == 0) {
+                app_state_set_switching(true);
+                on_mode_switch_requested(PROBE_MODE_DAP);
+            } else if (strcmp(line, "FLIP") == 0) {
+                ui_lvgl_request_flip();
+            } else if (strcmp(line, "STATUS") == 0) {
+                app_state_snapshot_t st;
+                app_state_get(&st);
+                ESP_LOGI(TAG, "[CMD] mode=%s link=%d rssi=%d flip=%d tgt=%s(%04X:%04X) baud=%lu dtr=%d rts=%d tx=%lu rx=%lu",
+                         st.mode == PROBE_MODE_DAP ? "DAP" : "ISP",
+                         st.link_online ? 1 : 0, (int)st.rssi, st.lcd_flipped ? 1 : 0,
+                         st.target.label, st.target.vid, st.target.pid,
+                         (unsigned long)st.baud_rate, st.dtr ? 1 : 0, st.rts ? 1 : 0,
+                         (unsigned long)st.tx_bytes, (unsigned long)st.rx_bytes);
+            }
+        } else if (pos < sizeof(line) - 1) {
+            line[pos++] = (char)ch;
+        }
+    }
 }
 
 static void sys_task(void *arg)
@@ -52,7 +96,7 @@ static void sys_task(void *arg)
 
 void app_main(void)
 {
-    ESP_LOGI(TAG, "=== ESP32-S3 Wireless Probe Transmitter v3.0 (IDF 6.1.1) ===");
+    ESP_LOGI(TAG, "=== ESP32-S3 Wireless Probe Transmitter v3.1 (IDF 6.1.1) ===");
 
     ESP_ERROR_CHECK(app_settings_init());
     app_settings_t cfg;
@@ -85,6 +129,7 @@ void app_main(void)
     }
 
     xTaskCreatePinnedToCore(sys_task, "tx_sys", 4096, NULL, 3, NULL, 0);
+    xTaskCreatePinnedToCore(console_cmd_task, "tx_cmd", 3072, NULL, 2, NULL, 0);
     ESP_LOGI(TAG, "Transmitter ready in mode: %s",
              (s_boot_mode == PROBE_MODE_DAP) ? "DAP/JTAG" : "USB_ISP");
 }

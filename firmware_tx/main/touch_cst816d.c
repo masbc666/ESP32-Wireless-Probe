@@ -14,7 +14,7 @@ static const char *TAG = "touch";
 
 #define TP_REG_DATA          0x02U
 #define TP_DATA_LEN          7U
-#define TP_XFER_TIMEOUT_MS   80U
+#define TP_XFER_TIMEOUT_MS   100U
 
 static i2c_master_bus_handle_t s_bus;
 static i2c_master_dev_handle_t s_dev;
@@ -25,6 +25,8 @@ static bool s_pressed;
 static uint16_t s_raw_x;
 static uint16_t s_raw_y;
 static int64_t s_last_evt_us;
+static uint32_t s_pt_cnt;
+static int64_t s_last_log_us;
 
 static void IRAM_ATTR tp_int_isr(void *arg)
 {
@@ -49,17 +51,22 @@ static void tp_task(void *arg)
         }
         const uint16_t x = (uint16_t)(((buf[1] & 0x0FU) << 8) | buf[2]);
         const uint16_t y = (uint16_t)(((buf[3] & 0x0FU) << 8) | buf[4]);
+        const int64_t now_us = esp_timer_get_time();
+
         portENTER_CRITICAL(&s_mux);
         s_pressed = true;
         s_raw_x = x;
         s_raw_y = y;
-        s_last_evt_us = esp_timer_get_time();
+        s_last_evt_us = now_us;
         portEXIT_CRITICAL(&s_mux);
+
+        s_pt_cnt++;
     }
 }
 
 esp_err_t touch_cst816d_init(void)
 {
+    /* Proven CST816D reset sequence: high 200ms -> low 10ms -> high 200ms */
     const gpio_config_t rst_cfg = {
         .pin_bit_mask = BIT64(TX_PIN_TOUCH_RST),
         .mode = GPIO_MODE_OUTPUT,
@@ -69,11 +76,11 @@ esp_err_t touch_cst816d_init(void)
     };
     ESP_RETURN_ON_ERROR(gpio_config(&rst_cfg), TAG, "rst gpio failed");
     gpio_set_level(TX_PIN_TOUCH_RST, 1);
-    vTaskDelay(pdMS_TO_TICKS(100));
+    vTaskDelay(pdMS_TO_TICKS(200));
     gpio_set_level(TX_PIN_TOUCH_RST, 0);
     vTaskDelay(pdMS_TO_TICKS(10));
     gpio_set_level(TX_PIN_TOUCH_RST, 1);
-    vTaskDelay(pdMS_TO_TICKS(150));
+    vTaskDelay(pdMS_TO_TICKS(200));
 
     const i2c_master_bus_config_t bus_cfg = {
         .i2c_port = TX_TOUCH_I2C_PORT,
@@ -117,7 +124,7 @@ esp_err_t touch_cst816d_init(void)
     }
 
     xTaskCreatePinnedToCore(tp_task, "tp_task", 3072, NULL, 5, NULL, 1);
-    ESP_LOGI(TAG, "CST816D ready (I2C 400kHz, addr=0x%02X, POSEDGE)", TX_TOUCH_I2C_ADDR);
+    ESP_LOGI(TAG, "CST816D ready (I2C 400kHz, addr=0x%02X, POSEDGE, calibrated map)", TX_TOUCH_I2C_ADDR);
     return ESP_OK;
 }
 
@@ -125,9 +132,10 @@ void touch_cst816d_read(int16_t *x, int16_t *y, bool *pressed, bool lcd_flipped)
 {
     bool down = false;
     uint16_t rx = 0, ry = 0;
+    const int64_t now_us = esp_timer_get_time();
 
     portENTER_CRITICAL(&s_mux);
-    if (s_pressed && (esp_timer_get_time() - s_last_evt_us) < ((int64_t)TX_TOUCH_RELEASE_TIMEOUT_MS * 1000LL)) {
+    if (s_pressed && (now_us - s_last_evt_us) < ((int64_t)TX_TOUCH_RELEASE_TIMEOUT_MS * 1000LL)) {
         down = true;
         rx = s_raw_x;
         ry = s_raw_y;
@@ -141,17 +149,24 @@ void touch_cst816d_read(int16_t *x, int16_t *y, bool *pressed, bool lcd_flipped)
         return;
     }
 
-    /* Map 172x320 native portrait coordinates to 320x172 landscape */
-    int16_t ux = (int16_t)ry;
-    int16_t uy = (int16_t)(TX_LCD_NATIVE_W - 1 - (int16_t)rx);
-    if (lcd_flipped) {
-        ux = (int16_t)(TX_LCD_H_RES - 1 - ux);
-        uy = (int16_t)(TX_LCD_V_RES - 1 - uy);
-    }
+    /* Verified calibrated mapping (ESPWirelessProbe/probe_transmitter/main/ui.c):
+     *   Unflipped: dx = (320 - 1) - ry, dy = (172 - 1) - rx
+     *   Flipped:   180-deg mirror of unflipped result */
+    int16_t sx = (int16_t)(TX_LCD_NATIVE_H - 1) - (int16_t)ry;
+    int16_t sy = (int16_t)(TX_LCD_NATIVE_W - 1) - (int16_t)rx;
+    int16_t ux = lcd_flipped ? ((int16_t)(TX_LCD_H_RES - 1) - sx) : sx;
+    int16_t uy = lcd_flipped ? ((int16_t)(TX_LCD_V_RES - 1) - sy) : sy;
+
     if (ux < 0) ux = 0;
     if (ux >= TX_LCD_H_RES) ux = TX_LCD_H_RES - 1;
     if (uy < 0) uy = 0;
     if (uy >= TX_LCD_V_RES) uy = TX_LCD_V_RES - 1;
+
+    if ((now_us - s_last_log_us) > 250000LL) {
+        s_last_log_us = now_us;
+        ESP_LOGI(TAG, "touch #%lu raw=(%u,%u) -> ui=(%d,%d) flip=%d",
+                 (unsigned long)s_pt_cnt, rx, ry, ux, uy, lcd_flipped ? 1 : 0);
+    }
 
     *pressed = true;
     *x = ux;

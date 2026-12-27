@@ -46,8 +46,9 @@
 | 触摸 (CST816D) | `INT` / `RST` / `SDA` / `SCL` | `IO14` / `IO15` / `IO16` / `IO17` | I2C 400kHz, 地址 `0x15`, `INT` 上升沿触发 |
 
 **触摸/显示优化**：
-- I80 写时钟 `20 MHz`，使用 `esp_lcd_i80_alloc_draw_buffer` 分配 DMA 对齐内部缓冲。
-- CST816D 独立触摸任务响应上升沿中断，读取 `0x02` 起 7 字节，提高轮询响应速度并缩短释放超时至 `120 ms`。
+- I80 写时钟 `20 MHz`，使用 `esp_lcd_i80_alloc_draw_buffer` 分配 DMA 对齐内部缓冲；LVGL 9.6.0 通过 `flush_wait_cb` 二进制信号量（由 `on_color_trans_done` ISR 释放，ISR 内零日志）消除忙等。
+- CST816D 恢复实机验证的复位时序（`高 200ms → 低 10ms → 高 200ms`），独立触摸任务响应 `INT` 上升沿中断并读取 `0x02` 起 7 字节（I2C 超时 `100 ms`，释放超时 `180 ms`）。
+- 校准坐标映射与原工程一致：未翻转 `sx = 319 - ry`、`sy = 171 - rx`；180° 翻转时 `ux = 319 - sx`、`uy = 171 - sy`。
 
 ### 2.2 接收机引脚表（依据 `hardware/接收机SCH_Schematic2_2026-12-28.pdf`）
 
@@ -117,7 +118,8 @@ esp32wirelessprobe/
 │   └── REQUIREMENTS_AND_DESIGN.md
 ├── hardware/                       # 原理图 PDF、Layout、实物照
 ├── tools/
-│   └── idf61.ps1                   # ESP-IDF 6.1.1 + xtensa 构建助手
+│   ├── idf61.ps1                   # ESP-IDF 6.1.1 + xtensa 构建助手
+│   └── test_usb_cdc_flow.py        # 无线 USB CDC-ACM 端到端数据流/DTR/RTS/波特率测试
 ├── components/                     # 双端共享组件（零重复拷贝）
 │   ├── board_config/               # 引脚真值与共享类型
 │   ├── dap_common/                 # CMSIS-DAP v2 常量与包长解析器
@@ -147,6 +149,9 @@ esp32wirelessprobe/
 
 ### 7.2 实机问题修复记录
 - **Full-Speed USB OUT 流水线粘包**：当 `usbd_ep_start_read(..., 1024)` 开启时，DWC2 会把 OpenOCD 流水线中恰好为 64B 倍数的 OUT 包拼接在一起。已修复为**始终按 `64B`（FS MPS）读取**，并用 `dap_measure_request()` 实时切帧；同时将 `ID_DAP_Disconnect` 会话状态重置移至任务上下文执行。
+- **FreeRTOS 100 Hz tick 截断导致忙等与 TWDT**：默认 `CONFIG_FREERTOS_HZ=100`（10 ms tick）会把 `pdMS_TO_TICKS(5)` 截断为 `0`，导致 `dap_tx` 与 `lvgl` 任务 100% 忙转触发任务看门狗。已在双端 `sdkconfig.defaults` 设置 `CONFIG_FREERTOS_HZ=1000`，并为等待调用增加最小 1-tick 保护；发射机启用 5s TWDT（仅监控 CPU0 空闲任务，CPU1 由 `lvgl` 任务主动喂狗）。
+- **CherryUSB DTR/RTS 原子性与 Windows `usbser.sys` 行为**：`usbd_cdc_acm_set_dtr()` 仅记录 `s_dtr`，`usbd_cdc_acm_set_rts()` 记录 `s_rts` 并投递单条原子 `CDC_CTRL_EVT_LINE_STATE`，避免拆成两次无线控制帧；临界区改用 `portENTER_CRITICAL_SAFE()`。实测确认 Windows `usbser.sys` 会缓存单独的 `RTS` 更新并在写入 `DTR` 时统一发出 `SET_CONTROL_LINE_STATE`，因此测试脚本与 `esptool` 一致采用“先 `RTS` 后 `DTR`”。
+- **模式切换 `DAP -> USB_ISP -> DAP` 后 `CMD_CONNECT` 超时**：`dap_protocol_disable_port()` 在切到 `USB_ISP` 时置 `s_transfer_abort = true`，切回 `DAP/JTAG` 或执行 `cmd_connect()` 时未清除，导致 `wl_dap_send_response()` → `dap_send_reliable()` 误判中止而直接返回 `ESP_ERR_INVALID_STATE`。已新增 `dap_protocol_clear_abort()` 并在切回 `PROBE_MODE_DAP` 及 `cmd_connect()` 各分支清零。
 
 ### 7.3 STM32G474 无线 SWD 端到端实测（OpenOCD 0.12.0）
 - **识别信息**：SWD DPIDR `0x2ba01477`、Cortex-M4 r0p1、Device IDCODE `0x20036469`（STM32G47/G48xx）、RDP Level 0、512 KiB Dual-Bank Flash。
@@ -157,8 +162,29 @@ esp32wirelessprobe/
   - 64 KiB Flash 读回 (`dump_image 0x08000000`)：`2.539 s`（**`25.208 KiB/s`**）
   - 2000 kHz 与 4000 kHz 读回 SHA-256 完全一致：`409bc69b26687ed1`
 
-### 7.4 待人工实机复测项
-- 触摸屏实际点按切换 `DAP/JTAG` ↔ `USB ISP` 模式后 Windows `0x303A:0x8301` CDC 枚举与 `FLIP` 方向确认。
-- 接收机 `USB2` 口插入目标 ESP32 开发板（原生 USB-Serial/JTAG 及 CH340/CH343/CP2102）进行 `esptool` 烧录与串口监控实测。
+### 7.4 大按键 UI 重构与无线 USB CDC 数据流实测（2026-12-28）
+- **UI 重构（`320×172` 横屏，`firmware_tx/main/ui_lvgl.c`）**：
+  - 顶栏（`y=0..32`）：纯状态显示（`WirelessProbe` + `LINK -XXdBm`/`OFFLINE`），不再放置小按键。
+  - 第一行（`y=36..98`, 高 `62 px`）：`MODE` 大按钮（`206×62`, `ext_click_area=6`）+ 大号 **`FLIP` 按钮（`90×62`, `ext_click_area=8`）**。
+  - 第二行（`y=104..166`, 高 `62 px`）：DAP 模式为 `PKT` 按钮（`206×62`）+ `STATE` 状态框（`90×62`）；USB ISP 模式为通栏遥测卡（`304×62`），显示目标设备、波特率、`DTR/RTS` 与 `TX/RX` 字节计数。
+  - 居中黄框提示 Toast（自动隐藏）。
+  - 串口调试命令：TX 支持 `MODE DAP` / `MODE ISP` / `FLIP` / `STATUS`，RX 支持 `LOOPBACK ON` / `LOOPBACK OFF` / `STATUS`（默认关闭软件回环）。
+- **自动化回归测试（`python tools/test_usb_cdc_flow.py` + 紧接 OpenOCD，全程不复位 RX）**：
+  - 模式切换：`TX (COM6)` 自动切入 `USB ISP` 并被 Windows 枚举为 **`COM8` (`VID_303A&PID_8301`)**。
+  - DTR/RTS 原子序列（先 `RTS` 后 `DTR`）：`[(0, 0), (0, 1), (1, 0), (1, 1), (0, 0)]` → **PASS**。
+  - 波特率 Barrier：`115200` / `460800` / `921600` / `1500000` / `115200` 全部在 RX `[CDC_RX_CTRL] LINE_CODING` 收到并回显正确 → **PASS**。
+  - 数据完整性与吞吐（RTT）：
+    - `1B` ping-pong：`0.018 s`（`0.05 KiB/s`）→ **PASS**
+    - ASCII (`43B`)：`0.025 s`（`1.68 KiB/s`）→ **PASS**
+    - Binary `0x00..0xFF` (`256B`)：`0.030 s`（`8.39 KiB/s`）→ **PASS**
+    - Exact FS MPS `64B` ZLP：`0.016 s`（`3.84 KiB/s`）→ **PASS**
+    - Exact ESP-NOW chunk `1024B`：`0.030 s`（`33.89 KiB/s`）→ **PASS**
+    - Continuous stream `16 KiB`：`0.411 s`（**`38.97 KiB/s`**）→ **PASS**
+  - RX 无线链路统计：`tx_ok=151 retry=0 fail=0 rx_ok=113 crc=0 dup=0`。
+  - 切回 `DAP/JTAG`（`USB\VID_0D28&PID_0204\B43A45342290`）后**不复位 RX** 立即执行 OpenOCD `4000 kHz` 冒烟校验：`OCD_EXIT=0`，成功识别 `DPIDR 0x2ba01477`、`IDCODE 0x20036469`、`512 KiB dual-bank Flash`。
+
+### 7.5 待人工实机复测项
+- 实际手指点按新布局的大号 `FLIP`、`MODE`、`PKT` 按钮，确认触摸坐标校准与 180° 翻转手感。
+- 接收机 `USB2` 口插入真实目标 ESP32 开发板（原生 USB-Serial/JTAG 及 CH340/CH343/CP2102）进行 `esptool` 烧录与串口监控实测。
 - 目标板 JTAG 接口（`IO38..42`）连接实测。
 

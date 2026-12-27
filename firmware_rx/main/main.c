@@ -2,6 +2,7 @@
 
 #include "dap_defs.h"
 #include "dap_protocol.h"
+#include "driver/uart.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -65,6 +66,44 @@ static void dap_rx_task(void *arg)
     }
 }
 
+static void console_cmd_task(void *arg)
+{
+    (void)arg;
+    (void)uart_driver_install(UART_NUM_0, 512, 0, 0, NULL, 0);
+    char line[64];
+    size_t pos = 0;
+
+    for (;;) {
+        uint8_t ch = 0;
+        if (uart_read_bytes(UART_NUM_0, &ch, 1, pdMS_TO_TICKS(50)) <= 0) {
+            continue;
+        }
+        if (ch == '\r' || ch == '\n') {
+            if (pos == 0) continue;
+            line[pos] = '\0';
+            pos = 0;
+            if (strcmp(line, "LOOPBACK ON") == 0) {
+                usb_host_bridge_set_loopback(true);
+            } else if (strcmp(line, "LOOPBACK OFF") == 0) {
+                usb_host_bridge_set_loopback(false);
+            } else if (strcmp(line, "STATUS") == 0) {
+                probe_usb_target_info_t info;
+                usb_host_bridge_get_target_info(&info);
+                wl_stats_t ws;
+                wl_get_stats(&ws);
+                ESP_LOGI(TAG, "[CMD] mode=%s loopback=%d tgt=%s(%04X:%04X) tx_ok=%lu retry=%lu fail=%lu rx_ok=%lu crc=%lu dup=%lu",
+                         s_mode == PROBE_MODE_DAP ? "DAP" : "ISP",
+                         usb_host_bridge_is_loopback() ? 1 : 0,
+                         info.label, info.vid, info.pid,
+                         (unsigned long)ws.tx_ok, (unsigned long)ws.tx_retry, (unsigned long)ws.tx_fail,
+                         (unsigned long)ws.rx_ok, (unsigned long)ws.rx_crc_err, (unsigned long)ws.rx_drop_dup);
+            }
+        } else if (pos < sizeof(line) - 1) {
+            line[pos++] = (char)ch;
+        }
+    }
+}
+
 static void heartbeat_task(void *arg)
 {
     (void)arg;
@@ -78,6 +117,7 @@ static void heartbeat_task(void *arg)
                 ESP_LOGI(TAG, "Switched to mode: USB_ISP");
             } else {
                 usb_host_bridge_set_enabled(false);
+                dap_protocol_clear_abort();
                 ESP_LOGI(TAG, "Switched to mode: DAP/JTAG");
             }
         }
@@ -113,6 +153,7 @@ void app_main(void)
     /* Pin DAP/JTAG bit-bang engine exclusively to Core 1 for deterministic timing */
     xTaskCreatePinnedToCore(dap_rx_task, "dap_rx", 8192, NULL, 10, NULL, 1);
     xTaskCreatePinnedToCore(heartbeat_task, "rx_hb", 3072, NULL, 3, &s_hb_task, 0);
+    xTaskCreatePinnedToCore(console_cmd_task, "rx_cmd", 3072, NULL, 2, NULL, 0);
 
     ESP_LOGI(TAG, "Receiver ready: SWD(IO33/34/48) JTAG(IO38-42/48) USB-Host(IO19/20)");
 }

@@ -16,6 +16,7 @@ idf_component_register(
         cherryusb
         lvgl
         driver
+        esp_driver_uart
         esp_lcd
         esp_timer
         nvs_flash

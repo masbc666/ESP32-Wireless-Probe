@@ -14,7 +14,7 @@ static esp_lcd_panel_handle_t s_panel;
 static esp_lcd_panel_io_handle_t s_io;
 static bool s_flipped;
 
-esp_err_t display_i80_init(esp_lcd_panel_io_color_trans_done_cb_t done_cb, void *user_ctx)
+esp_err_t display_i80_init(void)
 {
     esp_lcd_i80_bus_handle_t bus = NULL;
     const esp_lcd_i80_bus_config_t bus_cfg = {
@@ -35,8 +35,8 @@ esp_err_t display_i80_init(esp_lcd_panel_io_color_trans_done_cb_t done_cb, void 
         .cs_gpio_num = TX_PIN_LCD_CS,
         .pclk_hz = TX_LCD_PCLK_HZ,
         .trans_queue_depth = 10,
-        .on_color_trans_done = done_cb,
-        .user_ctx = user_ctx,
+        .on_color_trans_done = NULL, /* Registered after lv_display_create() in ui_lvgl.c */
+        .user_ctx = NULL,
         .lcd_cmd_bits = 8,
         .lcd_param_bits = 8,
         .dc_levels = {

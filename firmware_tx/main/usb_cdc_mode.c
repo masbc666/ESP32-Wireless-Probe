@@ -106,6 +106,7 @@ static StreamBufferHandle_t s_tx_sb; /* PC -> Wireless -> RX */
 static StreamBufferHandle_t s_rx_sb; /* RX -> Wireless -> PC */
 static QueueHandle_t s_ctrl_q;
 static TaskHandle_t s_in_task;
+static portMUX_TYPE s_cdc_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static uint8_t compute_credits(void)
 {
@@ -163,19 +164,13 @@ void usbd_cdc_acm_get_line_coding(uint8_t busid, uint8_t intf, struct cdc_line_c
     }
 }
 
+/* CherryUSB calls set_dtr() immediately followed by set_rts() inside ONE
+ * CDC_REQUEST_SET_CONTROL_LINE_STATE setup request. Queue ONE atomic event in set_rts(). */
 void usbd_cdc_acm_set_dtr(uint8_t busid, uint8_t intf, bool dtr)
 {
     (void)busid;
     (void)intf;
     s_dtr = dtr;
-    if (!s_ctrl_q) return;
-    cdc_ctrl_evt_t evt = {
-        .type = CDC_CTRL_EVT_LINE_STATE,
-        .ls = { .dtr = dtr ? 1U : 0U, .rts = s_rts ? 1U : 0U },
-    };
-    BaseType_t hpw = pdFALSE;
-    (void)xQueueSendFromISR(s_ctrl_q, &evt, &hpw);
-    if (hpw == pdTRUE) portYIELD_FROM_ISR();
 }
 
 void usbd_cdc_acm_set_rts(uint8_t busid, uint8_t intf, bool rts)
@@ -286,10 +281,15 @@ static void cdc_tx_task(void *arg)
             flush_tx_sb_now(chunk);
             app_state_set_serial_cfg(s_baud, s_dtr, s_rts);
             if (evt.type == CDC_CTRL_EVT_LINE_CODING) {
+                ESP_LOGI(TAG, "[CDC_TX_CTRL] LINE_CODING baud=%lu stop=%u parity=%u bits=%u",
+                         (unsigned long)evt.lc.baud_rate, evt.lc.stop_bits,
+                         evt.lc.parity, evt.lc.data_bits);
                 (void)wl_cdc_send_ctrl(WL_CDC_CTRL_LINE_CODING, &evt.lc, sizeof(evt.lc), 500);
             } else if (evt.type == CDC_CTRL_EVT_LINE_STATE) {
+                ESP_LOGI(TAG, "[CDC_TX_CTRL] LINE_STATE dtr=%u rts=%u", evt.ls.dtr, evt.ls.rts);
                 (void)wl_cdc_send_ctrl(WL_CDC_CTRL_LINE_STATE, &evt.ls, sizeof(evt.ls), 500);
             } else if (evt.type == CDC_CTRL_EVT_BREAK) {
+                ESP_LOGI(TAG, "[CDC_TX_CTRL] SEND_BREAK ms=%u", evt.break_ms);
                 (void)wl_cdc_send_ctrl(WL_CDC_CTRL_SEND_BREAK, &evt.break_ms, sizeof(evt.break_ms), 500);
             }
         }
@@ -297,12 +297,12 @@ static void cdc_tx_task(void *arg)
         /* 2. Resume USB OUT if hardware backpressure was active and space freed */
         if (s_out_paused && s_configured &&
             xStreamBufferSpacesAvailable(s_tx_sb) >= (CDC_OUT_PAUSE_THRESH * 2U)) {
-            portDISABLE_INTERRUPTS();
+            portENTER_CRITICAL_SAFE(&s_cdc_mux);
             if (s_out_paused) {
                 s_out_paused = false;
                 usbd_ep_start_read(TX_USB_BUS_ID, CDC_OUT_EP, s_out_buf, CDC_MAX_MPS);
             }
-            portENABLE_INTERRUPTS();
+            portEXIT_CRITICAL_SAFE(&s_cdc_mux);
         }
 
         /* 3. Coalesce outgoing PC bytes into up to 1024B wireless chunks */

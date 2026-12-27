@@ -12,6 +12,7 @@ idf_component_register(
         dap_common
         wireless_link
         esp_driver_gpio
+        esp_driver_uart
         esp_timer
         usb
         usb_host_cdc_acm

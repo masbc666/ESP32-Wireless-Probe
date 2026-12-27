@@ -33,6 +33,7 @@ typedef struct {
 } ctrl_evt_t;
 
 static volatile bool s_enabled;
+static volatile bool s_loopback;
 static cdc_acm_dev_hdl_t s_dev_hdl;
 static probe_usb_target_info_t s_target_info;
 static portMUX_TYPE s_info_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -98,6 +99,25 @@ void usb_host_bridge_set_enabled(bool enabled)
         xStreamBufferReset(s_uplink_sb);
         xStreamBufferReset(s_downlink_sb);
     }
+}
+
+void usb_host_bridge_set_loopback(bool enabled)
+{
+    s_loopback = enabled;
+    xStreamBufferReset(s_uplink_sb);
+    xStreamBufferReset(s_downlink_sb);
+    if (enabled && s_dev_hdl == NULL) {
+        set_target_info(true, PROBE_USB_DRV_CDC, 0xCAFE, 0x100B, "LOOPBACK");
+        ESP_LOGI(TAG, "[LOOPBACK] Enabled (software echo active when no USB target attached)");
+    } else if (!enabled && s_dev_hdl == NULL) {
+        set_target_info(false, PROBE_USB_DRV_NONE, 0, 0, "NO TARGET");
+        ESP_LOGI(TAG, "[LOOPBACK] Disabled");
+    }
+}
+
+bool usb_host_bridge_is_loopback(void)
+{
+    return s_loopback;
 }
 
 uint8_t usb_host_bridge_on_downlink_data(const uint8_t *data, uint16_t len)
@@ -273,6 +293,9 @@ static void handle_ctrl_evt(const ctrl_evt_t *evt)
     if (evt->cmd == WL_CDC_CTRL_LINE_CODING && evt->len >= sizeof(probe_line_coding_t)) {
         memcpy(&s_cached_lc, evt->payload, sizeof(s_cached_lc));
         s_have_lc = true;
+        ESP_LOGI(TAG, "[CDC_RX_CTRL] LINE_CODING baud=%lu stop=%u parity=%u bits=%u",
+                 (unsigned long)s_cached_lc.baud_rate, s_cached_lc.stop_bits,
+                 s_cached_lc.parity, s_cached_lc.data_bits);
         if (s_dev_hdl) {
             /* Drain pending downlink bytes BEFORE changing baud rate (barrier semantics) */
             uint8_t tmp[256];
@@ -291,6 +314,8 @@ static void handle_ctrl_evt(const ctrl_evt_t *evt)
     } else if (evt->cmd == WL_CDC_CTRL_LINE_STATE && evt->len >= sizeof(probe_line_state_t)) {
         memcpy(&s_cached_ls, evt->payload, sizeof(s_cached_ls));
         s_have_ls = true;
+        ESP_LOGI(TAG, "[CDC_RX_CTRL] LINE_STATE dtr=%u rts=%u",
+                 s_cached_ls.dtr, s_cached_ls.rts);
         if (s_dev_hdl) {
             (void)cdc_acm_host_set_control_line_state(s_dev_hdl,
                                                       s_cached_ls.dtr != 0U,
@@ -298,6 +323,7 @@ static void handle_ctrl_evt(const ctrl_evt_t *evt)
         }
     } else if (evt->cmd == WL_CDC_CTRL_SEND_BREAK && evt->len >= 2U) {
         const uint16_t dur = (uint16_t)evt->payload[0] | ((uint16_t)evt->payload[1] << 8);
+        ESP_LOGI(TAG, "[CDC_RX_CTRL] SEND_BREAK ms=%u", dur);
         if (s_dev_hdl) {
             (void)cdc_acm_host_send_break(s_dev_hdl, dur ? dur : 100);
         }
@@ -333,8 +359,17 @@ static void bridge_downlink_task(void *arg)
         }
 
         const size_t n = xStreamBufferReceive(s_downlink_sb, buf, sizeof(buf), pdMS_TO_TICKS(10));
-        if (n > 0U && s_enabled && s_dev_hdl) {
-            (void)cdc_acm_host_data_tx_blocking(s_dev_hdl, buf, n, 250);
+        if (n > 0U && s_enabled) {
+            if (s_dev_hdl) {
+                (void)cdc_acm_host_data_tx_blocking(s_dev_hdl, buf, n, 250);
+            } else if (s_loopback) {
+                /* Software loopback echo for automated end-to-end wireless CDC test */
+                size_t sent = 0;
+                while (sent < n && s_enabled && s_loopback) {
+                    const size_t w = xStreamBufferSend(s_uplink_sb, &buf[sent], n - sent, pdMS_TO_TICKS(50));
+                    sent += w;
+                }
+            }
             const uint8_t c = compute_credits();
             if (last_credits <= 1U && c >= 4U) {
                 (void)wl_sys_send_credit_update(c);

@@ -532,7 +532,8 @@ static void dap_tx_task(void *arg)
         }
 
         if (xQueueReceive(s_req_q, &req, 0) != pdTRUE) {
-            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5));
+            const TickType_t w = pdMS_TO_TICKS(5);
+            (void)ulTaskNotifyTake(pdTRUE, w ? w : 1);
             continue;
         }
 

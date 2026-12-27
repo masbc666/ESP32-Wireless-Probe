@@ -12,6 +12,8 @@ extern "C" {
 
 esp_err_t usb_host_bridge_init(void);
 void usb_host_bridge_set_enabled(bool enabled);
+void usb_host_bridge_set_loopback(bool enabled);
+bool usb_host_bridge_is_loopback(void);
 void usb_host_bridge_get_target_info(probe_usb_target_info_t *out);
 
 /* Called from wireless_link RX callbacks (must be fast & non-blocking) */

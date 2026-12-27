@@ -5,11 +5,14 @@
 #include "app_settings.h"
 #include "app_state.h"
 #include "display_i80.h"
+#include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_lcd_io_i80.h"
 #include "esp_log.h"
+#include "esp_task_wdt.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lvgl.h"
 #include "touch_cst816d.h"
@@ -19,12 +22,21 @@
 static const char *TAG = "ui";
 
 #define LVGL_BUF_LINES   40U
-#define LVGL_BUF_BYTES   (TX_LCD_H_RES * LVGL_BUF_LINES * sizeof(uint16_t))
+#define LVGL_BUF_BYTES   (TX_LCD_H_RES * LVGL_BUF_LINES * 2U)
+#define LVGL_TICK_MS     2U
+#define LVGL_TASK_MS     5U
 
 static lv_display_t *s_disp;
+static SemaphoreHandle_t s_flush_sem;
+static volatile uint32_t s_done_cnt;
+static volatile uint32_t s_flush_cnt;
+static volatile bool s_force_redraw;
+static volatile bool s_flip_req;
+
 static lv_obj_t *s_link_label;
 static lv_obj_t *s_mode_btn;
 static lv_obj_t *s_mode_label;
+static lv_obj_t *s_flip_btn;
 static lv_obj_t *s_pkt_btn;
 static lv_obj_t *s_pkt_label;
 static lv_obj_t *s_state_box;
@@ -33,28 +45,46 @@ static lv_obj_t *s_isp_card;
 static lv_obj_t *s_tgt_label;
 static lv_obj_t *s_baud_label;
 static lv_obj_t *s_bytes_label;
-static volatile bool s_force_redraw;
+static lv_obj_t *s_toast;
+static lv_timer_t *s_toast_timer;
 
-static uint32_t lv_tick_get_ms(void)
+static void lv_tick_cb(void *arg)
 {
-    return (uint32_t)(esp_timer_get_time() / 1000LL);
+    (void)arg;
+    lv_tick_inc(LVGL_TICK_MS);
 }
 
-static bool lcd_trans_done_cb(esp_lcd_panel_io_handle_t io,
-                              esp_lcd_panel_io_event_data_t *edata,
-                              void *user_ctx)
+/* ISR context — NO logging here, only atomic count + semaphore + flush_ready */
+static bool on_color_trans_done(esp_lcd_panel_io_handle_t io,
+                                esp_lcd_panel_io_event_data_t *edata,
+                                void *user_ctx)
 {
     (void)io;
     (void)edata;
-    (void)user_ctx;
-    if (s_disp) {
-        lv_display_flush_ready(s_disp);
+    lv_display_t *disp = (lv_display_t *)user_ctx;
+    s_done_cnt++;
+    BaseType_t hp = pdFALSE;
+    if (s_flush_sem) {
+        xSemaphoreGiveFromISR(s_flush_sem, &hp);
     }
-    return false;
+    if (disp) {
+        lv_display_flush_ready(disp);
+    }
+    return hp == pdTRUE;
+}
+
+/* Semaphore-based wait eliminates Core 1 busy-wait loop (proven WDT fix) */
+static void flush_wait_cb(lv_display_t *disp)
+{
+    (void)disp;
+    if (s_flush_sem) {
+        (void)xSemaphoreTake(s_flush_sem, pdMS_TO_TICKS(100));
+    }
 }
 
 static void lv_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 {
+    s_flush_cnt++;
     esp_lcd_panel_handle_t panel = display_i80_panel();
     if (!panel) {
         lv_display_flush_ready(disp);
@@ -65,6 +95,7 @@ static void lv_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_m
                                                     area->x2 + 1, area->y2 + 1,
                                                     px_map);
     if (err != ESP_OK) {
+        ESP_LOGW(TAG, "draw_bitmap failed: %s", esp_err_to_name(err));
         lv_display_flush_ready(disp);
     }
 }
@@ -75,20 +106,54 @@ static void lv_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
     int16_t x = 0, y = 0;
     bool pressed = false;
     touch_cst816d_read(&x, &y, &pressed, display_i80_is_flipped());
-    data->state = pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    if (!pressed) {
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+    data->state = LV_INDEV_STATE_PRESSED;
     data->point.x = x;
     data->point.y = y;
 }
 
+static void toast_hide_cb(lv_timer_t *t)
+{
+    if (s_toast) {
+        lv_obj_add_flag(s_toast, LV_OBJ_FLAG_HIDDEN);
+    }
+    s_toast_timer = NULL;
+    lv_timer_delete(t);
+}
+
+static void toast_show(const char *text)
+{
+    if (!s_toast) {
+        return;
+    }
+    lv_label_set_text(s_toast, text);
+    lv_obj_remove_flag(s_toast, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(s_toast);
+    if (s_toast_timer) {
+        lv_timer_delete(s_toast_timer);
+    }
+    s_toast_timer = lv_timer_create(toast_hide_cb, 1200, NULL);
+    lv_timer_set_repeat_count(s_toast_timer, 1);
+}
+
 static void style_card(lv_obj_t *obj, uint32_t bg, uint32_t border)
 {
-    lv_obj_set_style_bg_color(obj, lv_color_hex(bg), 0);
-    lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(obj, lv_color_hex(border), 0);
-    lv_obj_set_style_border_width(obj, 2, 0);
-    lv_obj_set_style_radius(obj, 8, 0);
-    lv_obj_set_style_pad_all(obj, 0, 0);
+    lv_obj_set_style_bg_color(obj, lv_color_hex(bg), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_color(obj, lv_color_hex(border), LV_PART_MAIN);
+    lv_obj_set_style_border_width(obj, 2, LV_PART_MAIN);
+    lv_obj_set_style_radius(obj, 10, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(obj, 0, LV_PART_MAIN);
     lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+}
+
+static void style_btn_pressed(lv_obj_t *btn, uint32_t pressed_bg)
+{
+    lv_obj_set_style_bg_color(btn, lv_color_hex(pressed_bg), LV_PART_MAIN | LV_STATE_PRESSED);
+    lv_obj_set_style_transform_scale(btn, 248, LV_PART_MAIN | LV_STATE_PRESSED);
 }
 
 static void on_flip_clicked(lv_event_t *e)
@@ -99,6 +164,8 @@ static void on_flip_clicked(lv_event_t *e)
     app_state_set_flipped(nf);
     (void)app_settings_save_lcd_flipped(nf);
     s_force_redraw = true;
+    ESP_LOGI(TAG, "FLIP -> %s", nf ? "180deg" : "normal");
+    toast_show(nf ? "FLIPPED 180" : "NORMAL");
 }
 
 static void on_mode_clicked(lv_event_t *e)
@@ -111,7 +178,7 @@ static void on_mode_clicked(lv_event_t *e)
     }
     const probe_mode_t next = (st.mode == PROBE_MODE_DAP) ? PROBE_MODE_USB_ISP : PROBE_MODE_DAP;
     app_state_set_switching(true);
-    lv_label_set_text(s_mode_label, "SWITCHING...");
+    toast_show(next == PROBE_MODE_USB_ISP ? "-> USB ISP" : "-> DAP/JTAG");
     app_state_request_mode_switch(next);
 }
 
@@ -122,24 +189,29 @@ static void on_pkt_clicked(lv_event_t *e)
     bool cmp = false;
     if (usb_dap_mode_cycle_packet_size(&sz, &cmp)) {
         (void)app_settings_save_dap_mode(sz, cmp);
+        char msg[24];
+        snprintf(msg, sizeof(msg), cmp ? "PKT %uB-C" : "PKT %uB", (unsigned)sz);
+        toast_show(msg);
         ESP_LOGI(TAG, "DAP packet mode -> %uB%s", sz, cmp ? "-compat" : "");
     } else {
+        toast_show("LOCKED");
         ESP_LOGI(TAG, "DAP packet mode locked while session active");
     }
 }
 
-static void refresh_ui(void)
+static void refresh_status_cb(lv_timer_t *t)
 {
+    (void)t;
     app_state_snapshot_t st;
     app_state_get(&st);
 
     char link_buf[32];
     if (st.link_online) {
         snprintf(link_buf, sizeof(link_buf), "LINK %ddBm", (int)st.rssi);
-        lv_obj_set_style_text_color(s_link_label, lv_color_hex(0x4ADE80), 0);
+        lv_obj_set_style_text_color(s_link_label, lv_color_hex(0x4ADE80), LV_PART_MAIN);
     } else {
         snprintf(link_buf, sizeof(link_buf), "OFFLINE");
-        lv_obj_set_style_text_color(s_link_label, lv_color_hex(0xF87171), 0);
+        lv_obj_set_style_text_color(s_link_label, lv_color_hex(0xF87171), LV_PART_MAIN);
     }
     lv_label_set_text(s_link_label, link_buf);
 
@@ -151,73 +223,190 @@ static void refresh_ui(void)
 
     if (st.mode == PROBE_MODE_DAP) {
         style_card(s_mode_btn, 0x132A46, 0x38BDF8);
-        lv_label_set_text(s_mode_label, "MODE: DAP / JTAG");
+        lv_label_set_text(s_mode_label, "DAP / JTAG");
         lv_obj_remove_flag(s_pkt_btn, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_state_box, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_isp_card, LV_OBJ_FLAG_HIDDEN);
 
         char pbuf[24];
-        if (st.dap_compat) {
-            snprintf(pbuf, sizeof(pbuf), "PKT: %uB-C", st.dap_packet_size);
-        } else {
-            snprintf(pbuf, sizeof(pbuf), "PKT: %uB", st.dap_packet_size);
-        }
+        snprintf(pbuf, sizeof(pbuf), st.dap_compat ? "PKT: %uB-C" : "PKT: %uB",
+                 (unsigned)st.dap_packet_size);
         lv_label_set_text(s_pkt_label, pbuf);
 
         if (st.dap_state == APP_DAP_STATE_ACTIVE) {
             style_card(s_state_box, 0x3B1618, 0xF87171);
             lv_label_set_text(s_state_label, "ACTIVE");
-            lv_obj_set_style_text_color(s_state_label, lv_color_hex(0xFECACA), 0);
+            lv_obj_set_style_text_color(s_state_label, lv_color_hex(0xFECACA), LV_PART_MAIN);
         } else if (st.dap_state == APP_DAP_STATE_SETUP) {
             style_card(s_state_box, 0x383211, 0xFACC15);
             lv_label_set_text(s_state_label, "SETUP");
-            lv_obj_set_style_text_color(s_state_label, lv_color_hex(0xFEF08A), 0);
+            lv_obj_set_style_text_color(s_state_label, lv_color_hex(0xFEF08A), LV_PART_MAIN);
         } else {
             style_card(s_state_box, 0x122D1D, 0x4ADE80);
             lv_label_set_text(s_state_label, "READY");
-            lv_obj_set_style_text_color(s_state_label, lv_color_hex(0xBBF7D0), 0);
+            lv_obj_set_style_text_color(s_state_label, lv_color_hex(0xBBF7D0), LV_PART_MAIN);
         }
     } else {
         style_card(s_mode_btn, 0x2E1A47, 0xA855F7);
-        lv_label_set_text(s_mode_label, "MODE: USB ISP");
+        lv_label_set_text(s_mode_label, "USB ISP");
         lv_obj_add_flag(s_pkt_btn, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_state_box, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_isp_card, LV_OBJ_FLAG_HIDDEN);
 
-        char tbuf[40];
+        char tbuf[44];
         if (st.target.connected) {
             snprintf(tbuf, sizeof(tbuf), "TGT: %s (%04X:%04X)",
                      st.target.label, st.target.vid, st.target.pid);
-            lv_obj_set_style_text_color(s_tgt_label, lv_color_hex(0x4ADE80), 0);
+            lv_obj_set_style_text_color(s_tgt_label, lv_color_hex(0x4ADE80), LV_PART_MAIN);
         } else {
             snprintf(tbuf, sizeof(tbuf), "TGT: NO TARGET");
-            lv_obj_set_style_text_color(s_tgt_label, lv_color_hex(0x94A3B8), 0);
+            lv_obj_set_style_text_color(s_tgt_label, lv_color_hex(0x94A3B8), LV_PART_MAIN);
         }
         lv_label_set_text(s_tgt_label, tbuf);
 
-        char bbuf[40];
-        snprintf(bbuf, sizeof(bbuf), "%lu bps  DTR:%d RTS:%d",
+        char bbuf[44];
+        snprintf(bbuf, sizeof(bbuf), "%lu bps   DTR:%d  RTS:%d",
                  (unsigned long)st.baud_rate, st.dtr ? 1 : 0, st.rts ? 1 : 0);
         lv_label_set_text(s_baud_label, bbuf);
 
-        char cbuf[40];
-        snprintf(cbuf, sizeof(cbuf), "TX:%luB  RX:%luB",
+        char cbuf[44];
+        snprintf(cbuf, sizeof(cbuf), "TX: %lu B    RX: %lu B",
                  (unsigned long)st.tx_bytes, (unsigned long)st.rx_bytes);
         lv_label_set_text(s_bytes_label, cbuf);
     }
 }
 
+static void build_widgets(void)
+{
+    lv_obj_t *scr = lv_screen_active();
+    lv_obj_set_style_bg_color(scr, lv_color_hex(0x0B1120), LV_PART_MAIN);
+    lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* Top Status Bar (y=0..32): pure info, zero tiny buttons */
+    lv_obj_t *title = lv_label_create(scr);
+    lv_label_set_text(title, "WirelessProbe");
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_obj_set_style_text_color(title, lv_color_hex(0xF8FAFC), LV_PART_MAIN);
+    lv_obj_set_pos(title, 10, 7);
+
+    s_link_label = lv_label_create(scr);
+    lv_label_set_text(s_link_label, "OFFLINE");
+    lv_obj_set_style_text_font(s_link_label, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_align(s_link_label, LV_ALIGN_TOP_RIGHT, -10, 8);
+
+    /* Row 1 (y=36..98, height 62px): BIG MODE button + HUGE FLIP button */
+    s_mode_btn = lv_button_create(scr);
+    lv_obj_set_pos(s_mode_btn, 8, 36);
+    lv_obj_set_size(s_mode_btn, 206, 62);
+    style_card(s_mode_btn, 0x132A46, 0x38BDF8);
+    style_btn_pressed(s_mode_btn, 0x1D4ED8);
+    lv_obj_add_event_cb(s_mode_btn, on_mode_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_set_ext_click_area(s_mode_btn, 6);
+    s_mode_label = lv_label_create(s_mode_btn);
+    lv_label_set_text(s_mode_label, "DAP / JTAG");
+    lv_obj_set_style_text_font(s_mode_label, &lv_font_montserrat_20, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_mode_label, lv_color_hex(0xF8FAFC), LV_PART_MAIN);
+    lv_obj_center(s_mode_label);
+
+    s_flip_btn = lv_button_create(scr);
+    lv_obj_set_pos(s_flip_btn, 222, 36);
+    lv_obj_set_size(s_flip_btn, 90, 62);
+    style_card(s_flip_btn, 0x1E293B, 0x64748B);
+    style_btn_pressed(s_flip_btn, 0x334155);
+    lv_obj_add_event_cb(s_flip_btn, on_flip_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_set_ext_click_area(s_flip_btn, 8);
+    lv_obj_t *flip_lbl = lv_label_create(s_flip_btn);
+    lv_label_set_text(flip_lbl, "FLIP");
+    lv_obj_set_style_text_font(flip_lbl, &lv_font_montserrat_20, LV_PART_MAIN);
+    lv_obj_set_style_text_color(flip_lbl, lv_color_hex(0xF1F5F9), LV_PART_MAIN);
+    lv_obj_center(flip_lbl);
+
+    /* Row 2 (y=104..166, height 62px): DAP mode controls */
+    s_pkt_btn = lv_button_create(scr);
+    lv_obj_set_pos(s_pkt_btn, 8, 104);
+    lv_obj_set_size(s_pkt_btn, 206, 62);
+    style_card(s_pkt_btn, 0x1E293B, 0x475569);
+    style_btn_pressed(s_pkt_btn, 0x334155);
+    lv_obj_add_event_cb(s_pkt_btn, on_pkt_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_set_ext_click_area(s_pkt_btn, 6);
+    s_pkt_label = lv_label_create(s_pkt_btn);
+    lv_label_set_text(s_pkt_label, "PKT: 1024B");
+    lv_obj_set_style_text_font(s_pkt_label, &lv_font_montserrat_20, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_pkt_label, lv_color_hex(0xE2E8F0), LV_PART_MAIN);
+    lv_obj_center(s_pkt_label);
+
+    s_state_box = lv_obj_create(scr);
+    lv_obj_set_pos(s_state_box, 222, 104);
+    lv_obj_set_size(s_state_box, 90, 62);
+    style_card(s_state_box, 0x122D1D, 0x4ADE80);
+    s_state_label = lv_label_create(s_state_box);
+    lv_label_set_text(s_state_label, "READY");
+    lv_obj_set_style_text_font(s_state_label, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_obj_center(s_state_label);
+
+    /* Row 2 (y=104..166, width 304px): USB ISP mode telemetry card */
+    s_isp_card = lv_obj_create(scr);
+    lv_obj_set_pos(s_isp_card, 8, 104);
+    lv_obj_set_size(s_isp_card, 304, 62);
+    style_card(s_isp_card, 0x18132B, 0x7E22CE);
+    lv_obj_add_flag(s_isp_card, LV_OBJ_FLAG_HIDDEN);
+
+    s_tgt_label = lv_label_create(s_isp_card);
+    lv_obj_set_style_text_font(s_tgt_label, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_pos(s_tgt_label, 12, 4);
+
+    s_baud_label = lv_label_create(s_isp_card);
+    lv_obj_set_style_text_font(s_baud_label, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_baud_label, lv_color_hex(0xE2E8F0), LV_PART_MAIN);
+    lv_obj_set_pos(s_baud_label, 12, 23);
+
+    s_bytes_label = lv_label_create(s_isp_card);
+    lv_obj_set_style_text_font(s_bytes_label, &lv_font_montserrat_12, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_bytes_label, lv_color_hex(0x94A3B8), LV_PART_MAIN);
+    lv_obj_set_pos(s_bytes_label, 12, 42);
+
+    /* Toast feedback badge (centered, hidden by default) */
+    s_toast = lv_label_create(scr);
+    lv_obj_set_style_text_font(s_toast, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_toast, lv_color_hex(0xFEF08A), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_toast, lv_color_hex(0x0F172A), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_toast, LV_OPA_90, LV_PART_MAIN);
+    lv_obj_set_style_border_color(s_toast, lv_color_hex(0xFACC15), LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_toast, 2, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_toast, 8, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(s_toast, 8, LV_PART_MAIN);
+    lv_obj_center(s_toast);
+    lv_obj_add_flag(s_toast, LV_OBJ_FLAG_HIDDEN);
+}
+
+void ui_lvgl_request_flip(void)
+{
+    s_flip_req = true;
+}
+
 static void lvgl_task(void *arg)
 {
     (void)arg;
+    esp_task_wdt_add(NULL);
     for (;;) {
-        refresh_ui();
+        if (s_flip_req) {
+            s_flip_req = false;
+            const bool nf = !display_i80_is_flipped();
+            (void)display_i80_set_flipped(nf);
+            app_state_set_flipped(nf);
+            (void)app_settings_save_lcd_flipped(nf);
+            s_force_redraw = true;
+            ESP_LOGI(TAG, "[CMD] FLIP -> %s", nf ? "180deg" : "normal");
+            toast_show(nf ? "FLIPPED 180" : "NORMAL");
+        }
         if (s_force_redraw) {
             s_force_redraw = false;
             lv_obj_invalidate(lv_screen_active());
         }
         lv_timer_handler();
-        vTaskDelay(pdMS_TO_TICKS(15));
+        esp_task_wdt_reset();
+        const TickType_t d = pdMS_TO_TICKS(LVGL_TASK_MS);
+        vTaskDelay(d ? d : 1);
     }
 }
 
@@ -227,21 +416,27 @@ esp_err_t ui_lvgl_init(void)
     app_state_get(&st);
     (void)display_i80_set_flipped(st.lcd_flipped);
 
-    esp_err_t err = display_i80_init(lcd_trans_done_cb, NULL);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Display init failed: %s", esp_err_to_name(err));
-        return err;
-    }
+    ESP_RETURN_ON_ERROR(display_i80_init(), TAG, "display init failed");
 
-    err = touch_cst816d_init();
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Touch init failed: %s", esp_err_to_name(err));
+    esp_err_t terr = touch_cst816d_init();
+    if (terr != ESP_OK) {
+        ESP_LOGW(TAG, "Touch init failed: %s", esp_err_to_name(terr));
     }
 
     lv_init();
-    lv_tick_set_cb(lv_tick_get_ms);
 
     s_disp = lv_display_create(TX_LCD_H_RES, TX_LCD_V_RES);
+    if (!s_disp) {
+        return ESP_ERR_NO_MEM;
+    }
+    lv_display_set_color_format(s_disp, LV_COLOR_FORMAT_RGB565);
+
+    s_flush_sem = xSemaphoreCreateBinary();
+    if (!s_flush_sem) {
+        return ESP_ERR_NO_MEM;
+    }
+    lv_display_set_flush_wait_cb(s_disp, flush_wait_cb);
+
     void *buf1 = esp_lcd_i80_alloc_draw_buffer(display_i80_io(), LVGL_BUF_BYTES,
                                                MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     void *buf2 = esp_lcd_i80_alloc_draw_buffer(display_i80_io(), LVGL_BUF_BYTES,
@@ -253,97 +448,34 @@ esp_err_t ui_lvgl_init(void)
     lv_display_set_buffers(s_disp, buf1, buf2, LVGL_BUF_BYTES, LV_DISPLAY_RENDER_MODE_PARTIAL);
     lv_display_set_flush_cb(s_disp, lv_flush_cb);
 
+    const esp_lcd_panel_io_callbacks_t cbs = {
+        .on_color_trans_done = on_color_trans_done,
+    };
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_register_event_callbacks(display_i80_io(), &cbs, s_disp),
+                        TAG, "register trans callback failed");
+
+    const esp_timer_create_args_t tick_args = {
+        .callback = lv_tick_cb,
+        .name = "lvgl_tick",
+    };
+    esp_timer_handle_t tick_timer = NULL;
+    ESP_RETURN_ON_ERROR(esp_timer_create(&tick_args, &tick_timer), TAG, "tick timer failed");
+    ESP_RETURN_ON_ERROR(esp_timer_start_periodic(tick_timer, LVGL_TICK_MS * 1000), TAG, "tick start failed");
+
     lv_indev_t *indev = lv_indev_create();
     lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(indev, lv_touch_read_cb);
+    lv_indev_set_display(indev, s_disp);
 
-    /* Root screen */
-    lv_obj_t *scr = lv_screen_active();
-    lv_obj_set_style_bg_color(scr, lv_color_hex(0x0F172A), 0);
-    lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
+    build_widgets();
+    lv_timer_create(refresh_status_cb, 100, NULL);
+    refresh_status_cb(NULL);
 
-    /* Top Bar */
-    lv_obj_t *title = lv_label_create(scr);
-    lv_label_set_text(title, "WirelessProbe");
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(title, lv_color_hex(0xF8FAFC), 0);
-    lv_obj_set_pos(title, 10, 8);
-
-    s_link_label = lv_label_create(scr);
-    lv_label_set_text(s_link_label, "OFFLINE");
-    lv_obj_set_style_text_font(s_link_label, &lv_font_montserrat_12, 0);
-    lv_obj_set_pos(s_link_label, 148, 10);
-
-    lv_obj_t *flip_btn = lv_button_create(scr);
-    lv_obj_set_size(flip_btn, 58, 28);
-    lv_obj_set_pos(flip_btn, TX_LCD_H_RES - 66, 4);
-    style_card(flip_btn, 0x1E293B, 0x475569);
-    lv_obj_add_event_cb(flip_btn, on_flip_clicked, LV_EVENT_CLICKED, NULL);
-    lv_obj_set_ext_click_area(flip_btn, 8);
-    lv_obj_t *flip_lbl = lv_label_create(flip_btn);
-    lv_label_set_text(flip_lbl, "FLIP");
-    lv_obj_set_style_text_font(flip_lbl, &lv_font_montserrat_12, 0);
-    lv_obj_set_style_text_color(flip_lbl, lv_color_hex(0xCBD5E1), 0);
-    lv_obj_center(flip_lbl);
-
-    /* Mode Switch Button (primary action) */
-    s_mode_btn = lv_button_create(scr);
-    lv_obj_set_size(s_mode_btn, TX_LCD_H_RES - 16, 48);
-    lv_obj_set_pos(s_mode_btn, 8, 38);
-    style_card(s_mode_btn, 0x132A46, 0x38BDF8);
-    lv_obj_add_event_cb(s_mode_btn, on_mode_clicked, LV_EVENT_CLICKED, NULL);
-    lv_obj_set_ext_click_area(s_mode_btn, 6);
-    s_mode_label = lv_label_create(s_mode_btn);
-    lv_label_set_text(s_mode_label, "MODE: DAP / JTAG");
-    lv_obj_set_style_text_font(s_mode_label, &lv_font_montserrat_20, 0);
-    lv_obj_set_style_text_color(s_mode_label, lv_color_hex(0xF8FAFC), 0);
-    lv_obj_center(s_mode_label);
-
-    /* Bottom Area: DAP Mode */
-    s_pkt_btn = lv_button_create(scr);
-    lv_obj_set_size(s_pkt_btn, 168, 68);
-    lv_obj_set_pos(s_pkt_btn, 8, 94);
-    style_card(s_pkt_btn, 0x1E293B, 0x64748B);
-    lv_obj_add_event_cb(s_pkt_btn, on_pkt_clicked, LV_EVENT_CLICKED, NULL);
-    lv_obj_set_ext_click_area(s_pkt_btn, 6);
-    s_pkt_label = lv_label_create(s_pkt_btn);
-    lv_label_set_text(s_pkt_label, "PKT: 1024B");
-    lv_obj_set_style_text_font(s_pkt_label, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(s_pkt_label, lv_color_hex(0xE2E8F0), 0);
-    lv_obj_center(s_pkt_label);
-
-    s_state_box = lv_obj_create(scr);
-    lv_obj_set_size(s_state_box, 128, 68);
-    lv_obj_set_pos(s_state_box, 184, 94);
-    style_card(s_state_box, 0x122D1D, 0x4ADE80);
-    s_state_label = lv_label_create(s_state_box);
-    lv_label_set_text(s_state_label, "READY");
-    lv_obj_set_style_text_font(s_state_label, &lv_font_montserrat_20, 0);
-    lv_obj_center(s_state_label);
-
-    /* Bottom Area: USB ISP Mode */
-    s_isp_card = lv_obj_create(scr);
-    lv_obj_set_size(s_isp_card, TX_LCD_H_RES - 16, 68);
-    lv_obj_set_pos(s_isp_card, 8, 94);
-    style_card(s_isp_card, 0x1E293B, 0x7E22CE);
-    lv_obj_add_flag(s_isp_card, LV_OBJ_FLAG_HIDDEN);
-
-    s_tgt_label = lv_label_create(s_isp_card);
-    lv_obj_set_style_text_font(s_tgt_label, &lv_font_montserrat_14, 0);
-    lv_obj_set_pos(s_tgt_label, 12, 6);
-
-    s_baud_label = lv_label_create(s_isp_card);
-    lv_obj_set_style_text_font(s_baud_label, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(s_baud_label, lv_color_hex(0xE2E8F0), 0);
-    lv_obj_set_pos(s_baud_label, 12, 26);
-
-    s_bytes_label = lv_label_create(s_isp_card);
-    lv_obj_set_style_text_font(s_bytes_label, &lv_font_montserrat_12, 0);
-    lv_obj_set_style_text_color(s_bytes_label, lv_color_hex(0x94A3B8), 0);
-    lv_obj_set_pos(s_bytes_label, 12, 46);
-
-    refresh_ui();
-    xTaskCreatePinnedToCore(lvgl_task, "lvgl", 6144, NULL, 4, NULL, 1);
-    ESP_LOGI(TAG, "LVGL 9.6 UI ready");
+    BaseType_t ok = xTaskCreatePinnedToCore(lvgl_task, "lvgl", 8192, NULL, 4, NULL, 1);
+    if (ok != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    ESP_LOGI(TAG, "LVGL 9.6 UI ready (%dx%d, flip=%d, semaphore wait)",
+             TX_LCD_H_RES, TX_LCD_V_RES, st.lcd_flipped ? 1 : 0);
     return ESP_OK;
 }

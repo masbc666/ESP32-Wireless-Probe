@@ -277,9 +277,35 @@ esp32wirelessprobe/
 | **STM32G474 `4 MHz SWD` 整段墙钟** | `8.74 s` | **`6.35 s`** | **+27.3%** |
 | **SWD `load/verify/dump 64 KiB`** | `1881 / 598 / 2539 ms` | **`1838 / 553 / 2384 ms`** | 哈希一致 |
 
-*(注：SWD 期间因 `tx` 当前 NVS 保存为 `pkt=256` 且仍受双 ACK 与 CPU bit-bang SWCLK 限制，后续 Phase 2 可进一步优化 `DAP` 流水线、消除双 ACK 与启用 `dedic_gpio`。)*
+*(注：SWD 期间因 `tx` 当前 NVS 保存为 `pkt=256` 且仍受双 ACK 与 CPU bit-bang SWCLK 限制，已在 Phase 2 进一步优化。)*
 
-### 7.10 待人工实机复测项
+### 7.10 Phase 2 串口与 SWD 联合提速与实测对比（分支 `feat/speedup`，2026-12-28）
+继续在 `feat/speedup` 分支（未合并至 `main`）实施 Phase 2 优化：
+- **无线串口 `CH_CDC_DATA` Go-Back-N 滑动窗口（`W = 4`）**：独立 `s_cdc_ack_q`（深度 12），引入随机会话代 `s_cdc_tx_gen` 防重启序号混淆，支持累积 ACK、RTO `45 ms` 整窗重传与 `wl_cdc_flush()` 空闲/控制 Barrier 冲刷（`WL_CDC_CTRL` 严格先 flush 数据再改波特率/DTR/RTS）；遇到短帧（`<1024 B`）、SLIP 结束（尾字节 `0xC0`）、偶数 `seq`、窗口≥3 或信用紧张时请求 ACK。
+- **串口缓冲扩容与提前信用更新**：双端 `StreamBuffer` 从 `16 KiB` 扩至 **`24 KiB`**，接收端主动信用上报阈值由 `last<=1 && c>=4` 放宽至 `last<=3 && c>=6`。
+- **无线 SWD 2 帧 RPC（消除冗余 `WL_CH_ACK`）**：`CH_DAP` 请求与响应均不再要求独立传输层 ACK（每条命令从 4 帧降至 **2 帧**）；TX 在 `WL_DAP_RESP_RETRY_MS = 220 ms` 无响应时重发原 `(seq, gen)`，RX 靠去重守卫与响应缓存补发，兼顾低延迟与不重复执行。
+- **SWD 协议与底层引擎提速**：`dap_protocol.c` 对 `TransferBlock` 与连续普通 AP 读（无 `MATCH_VALUE`/`TIMESTAMP`）启用 **AP 读流水线**（`N+1` 次总线事务替代 `2N`）；`dap_swd.c` 将 `dap_swd_transfer` 放入 **`IRAM_ATTR`**，写 `0` 位时合并 `GPIO.out1_w1tc = DAP_MASK_SWDIO | DAP_MASK_SWCLK` 单次寄存器操作；`firmware_tx` 新增 `PKT 64|256|1024` 控制台命令并持久化到 NVS。
+
+**同口径实测对比（`v3.1` → `Phase 1` → `Phase 2`）：**
+
+| 测试项 | 基准 `v3.1` | Phase 1 (`MCS5`, `1440B`) | Phase 2 (本轮) | 相对 `v3.1` 提升 |
+| :--- | :--- | :--- | :--- | :---: |
+| **S31 `read-flash 256 KiB` @ `460800`** | — | `6.9 s` (`306.1 kbit/s`) | **`6.8 s` (`306.3 kbit/s`)** | `retry=0 fail=0 crc=0` |
+| **S31 `read-flash 256 KiB` @ `921600`** | — | `4.0 s` (`526.1 kbit/s`) | **`4.0 s` (`527.8 kbit/s`)** | `retry=0 fail=0 crc=0` |
+| **S31 `read-flash 256 KiB` @ `1500000`** | — | `2.9 s` (`725.1 kbit/s`) | **`2.9 s` (`723.4 kbit/s`)** | `retry=0 fail=0 crc=0` |
+| **S31 `read-flash 256 KiB` @ `2000000`** | — | — | **`2.4 s` (`856.9 kbit/s`)** | `sha_ok=True`, 零错 |
+| **S31 `radio.bin` 写 @ `460800`** | `55.6 s` (`225.4 kbit/s`) | `25.7 s` (`487.4 kbit/s`) | **`24.4 s` (`512.5 kbit/s`)** | **2.27×**（零错） |
+| **S31 `radio.bin` 写 @ `921600`** | — | `17.1 s` (`732.7 kbit/s`) | **`17.1 s` (`730.5 kbit/s`)** | **3.24×**（零错） |
+| **S31 `radio.bin` 写 @ `1500000`** | — | `15.2 s` (`826.1 kbit/s`) | **`15.2 s` (`826.1 kbit/s`)** | **3.66×**（`dup=4`, Verified） |
+| **S31 `radio.bin` 写 @ `2000000`** | — | — | **`14.9 s` (`837.7 kbit/s`)** | **3.72×**（零错） |
+| **SWD `4 MHz` `PKT=256` 整段墙钟** | `8.74 s` | `6.35 s` | **`3.76 s`** | **2.32×**（`tx_ok=770`, 零错） |
+| **SWD `4 MHz` `PKT=256` `load/verify/dump`** | `1881/598/2539 ms` | `1838/553/2384 ms` | **`1719/121/1629 ms`** | 哈希一致 |
+| **SWD `4 MHz` `PKT=1024` 整段墙钟** | — | — | **`2.47 s`** | **3.54×**（`tx_ok=319`, 零错） |
+| **SWD `4 MHz` `PKT=1024` `load/verify/dump`** | — | — | **`899/305/962 ms`** | 哈希 `409bc69b26687ed1` |
+
+*(注：所有 `S31 read-flash 256 KiB` 均校验 SHA-256 `22A6B36DC643F78B6881FC094CFD0F665FA438656C09A83F16AC6AC04A77DE85`；`write-flash radio.bin` 均通过 `Hash of data verified`。1.5M 下 `dup=4` 证明 Go-Back-N 滑动窗口在偶发丢 ACK 时无损恢复；2.0M 已逼近 ESP32-S31 stub Flash 擦写物理瓶颈。测毕已切回 `MODE ISP`，NVS 中 `dap_packet_size=1024` 已保存。)*
+
+### 7.11 待人工实机复测项
 - 目标板直连原生 `ESP-USB (303A:1001)`（无桥接芯片）及 CH340/FTDI 开发板的 `esptool` 无线烧录复测。
 - 目标板 JTAG 接口（`IO38..42`）连接实测。
 

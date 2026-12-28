@@ -54,6 +54,15 @@ static void console_cmd_task(void *arg)
                 on_mode_switch_requested(PROBE_MODE_DAP);
             } else if (strcmp(line, "FLIP") == 0) {
                 ui_lvgl_request_flip();
+            } else if (strcmp(line, "PKT 64") == 0 || strcmp(line, "PKT 256") == 0 || strcmp(line, "PKT 1024") == 0) {
+                const uint16_t sz = (strcmp(line, "PKT 64") == 0) ? 64U :
+                                    (strcmp(line, "PKT 256") == 0) ? 256U : 1024U;
+                const esp_err_t err = app_settings_save_dap_mode(sz, false);
+                bool live_ok = true;
+                if (s_boot_mode == PROBE_MODE_DAP) {
+                    live_ok = usb_dap_mode_set_packet_size(sz, false);
+                }
+                ESP_LOGI(TAG, "[CMD] pkt=%u saved=%s live=%d", (unsigned)sz, esp_err_to_name(err), live_ok ? 1 : 0);
             } else if (strcmp(line, "STATUS") == 0) {
                 app_state_snapshot_t st;
                 app_state_get(&st);

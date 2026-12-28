@@ -17,7 +17,7 @@
 
 static const char *TAG = "usb_bridge";
 
-#define BRIDGE_BUF_SIZE        16384U
+#define BRIDGE_BUF_SIZE        24576U
 #define BRIDGE_CHUNK_SIZE      WL_MAX_PAYLOAD_LEN
 #define CREDIT_UNIT            1440U
 #define USB_CDC_IO_BUF_SIZE    1536U
@@ -514,7 +514,7 @@ static void bridge_downlink_task(void *arg)
                 }
             }
             const uint8_t c = compute_credits();
-            if (last_credits <= 1U && c >= 4U) {
+            if (last_credits <= 3U && c >= 6U) {
                 (void)wl_sys_send_credit_update(c);
             }
             last_credits = c;
@@ -529,6 +529,9 @@ static void bridge_uplink_task(void *arg)
     for (;;) {
         size_t got = xStreamBufferReceive(s_uplink_sb, buf, sizeof(buf), pdMS_TO_TICKS(50));
         if (got == 0U || !s_enabled) {
+            if (s_enabled) {
+                (void)wl_cdc_flush(80);
+            }
             continue;
         }
         /* Short coalescing window (1ms); flush short SLIP ACKs immediately (0ms) */

@@ -9,6 +9,7 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_now.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/queue.h"
@@ -20,8 +21,11 @@ static const char *TAG = "wl";
 
 #define WL_ONLINE_TIMEOUT_US      3500000LL
 #define WL_DAP_ACK_TIMEOUT_MS     80U
+#define WL_DAP_RESP_RETRY_MS      220U
 #define WL_DAP_RETRY_MAX          12U
 #define WL_CDC_ACK_TIMEOUT_MS     60U
+#define WL_CDC_RTO_MS             45U
+#define WL_CDC_WIN_SIZE           4U
 #define WL_CDC_RETRY_MAX          16U
 #define WL_SYS_ACK_TIMEOUT_MS     120U
 #define WL_SYS_RETRY_MAX          8U
@@ -47,6 +51,16 @@ static const wl_rate_entry_t s_rate_table[WL_RATE_TIER_COUNT] = {
 
 #define WL_DAP_QUEUE_DEPTH        3U
 #define WL_ACK_QUEUE_DEPTH        8U
+#define WL_CDC_ACK_QUEUE_DEPTH    12U
+
+typedef struct {
+    uint8_t seq;
+    uint16_t payload_len;
+    TickType_t sent_tick;
+    uint8_t retries;
+    uint8_t ack_requested;
+    uint8_t payload[WL_MAX_PAYLOAD_LEN];
+} wl_cdc_slot_t;
 
 typedef struct {
     uint8_t seq;
@@ -79,14 +93,19 @@ static bool (*s_abort_poll)(void);
 
 static QueueHandle_t s_dap_rx_q;
 static QueueHandle_t s_ack_q;
+static QueueHandle_t s_cdc_ack_q;
 static SemaphoreHandle_t s_dap_tx_mux;
 static SemaphoreHandle_t s_cdc_tx_mux;
 static SemaphoreHandle_t s_sys_tx_mux;
 
 static uint8_t s_dap_tx_seq;
 static uint8_t s_cdc_tx_seq;
+static uint8_t s_cdc_tx_gen;
 static uint8_t s_cdc_ctrl_tx_seq;
 static uint8_t s_sys_tx_seq;
+
+static wl_cdc_slot_t s_cdc_win[WL_CDC_WIN_SIZE];
+static uint8_t s_cdc_win_count;
 
 /* Receiver-side DAP duplicate guard & cached response (almost exactly-once) */
 static portMUX_TYPE s_guard_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -103,9 +122,10 @@ static uint16_t s_dap_resp_cache_len;
 static uint8_t s_dap_resp_cache_buf[WL_MAX_PAYLOAD_LEN];
 static volatile bool s_dap_resend_req;
 
-/* Independent CDC RX duplicate filter */
+/* Independent CDC RX ordered filter (Go-Back-N with session gen resync) */
 static bool s_cdc_rx_valid;
-static uint8_t s_cdc_rx_last_seq;
+static uint8_t s_cdc_rx_gen;
+static uint8_t s_cdc_rx_expect_seq;
 static bool s_cdc_ctrl_rx_valid;
 static uint8_t s_cdc_ctrl_rx_last_seq;
 
@@ -335,7 +355,9 @@ static void handle_rx_dap(const wl_frame_t *f)
 
         if (is_dup) {
             s_stats.rx_drop_dup++;
-            send_ack_nonblock(WL_ACK_OK, WL_CH_DAP, f->seq, f->gen);
+            if (f->flags & WL_FLAG_REQ_ACK) {
+                send_ack_nonblock(WL_ACK_OK, WL_CH_DAP, f->seq, f->gen);
+            }
             if (s_dap_resp_cache_valid &&
                 s_dap_resp_cache_seq == f->seq &&
                 s_dap_resp_cache_gen == f->gen) {
@@ -377,12 +399,12 @@ static void handle_rx_dap(const wl_frame_t *f)
 
 static void handle_rx_cdc_data(const wl_frame_t *f)
 {
-    if (s_cdc_rx_valid && f->seq == s_cdc_rx_last_seq) {
-        /* Duplicate retransmit — ACK again without duplicating bytes */
+    const bool new_session = (!s_cdc_rx_valid || f->gen != s_cdc_rx_gen);
+    if (!new_session && f->seq != s_cdc_rx_expect_seq) {
+        /* Duplicate or out-of-order — drop and send cumulative ACK for last accepted */
         s_stats.rx_drop_dup++;
-        if (f->flags & WL_FLAG_REQ_ACK) {
-            send_ack_nonblock(WL_ACK_OK, WL_CH_CDC_DATA, f->seq, f->gen);
-        }
+        send_ack_nonblock(WL_ACK_OK, WL_CH_CDC_DATA,
+                          (uint8_t)(s_cdc_rx_expect_seq - 1U), s_cdc_rx_gen);
         return;
     }
 
@@ -391,7 +413,8 @@ static void handle_rx_cdc_data(const wl_frame_t *f)
         credits = s_cbs.on_cdc_data(f->payload, f->payload_len);
     }
     s_cdc_rx_valid = true;
-    s_cdc_rx_last_seq = f->seq;
+    s_cdc_rx_gen = f->gen;
+    s_cdc_rx_expect_seq = (uint8_t)(f->seq + 1U);
 
     if (f->flags & WL_FLAG_REQ_ACK) {
         wl_ack_payload_t ap = {
@@ -475,7 +498,11 @@ static void espnow_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data,
                 .credits = ap->credits,
             };
             s_peer_cdc_credits = ap->credits;
-            (void)xQueueSend(s_ack_q, &item, 0);
+            if (ap->acked_ch == WL_CH_CDC_DATA) {
+                (void)xQueueSend(s_cdc_ack_q, &item, 0);
+            } else {
+                (void)xQueueSend(s_ack_q, &item, 0);
+            }
         }
         break;
     case WL_CH_SYS:
@@ -517,12 +544,15 @@ esp_err_t wl_init(wl_role_t role, const wl_callbacks_t *cbs)
 
     s_dap_rx_q = xQueueCreate(WL_DAP_QUEUE_DEPTH, sizeof(wl_dap_pkt_t));
     s_ack_q = xQueueCreate(WL_ACK_QUEUE_DEPTH, sizeof(wl_ack_item_t));
+    s_cdc_ack_q = xQueueCreate(WL_CDC_ACK_QUEUE_DEPTH, sizeof(wl_ack_item_t));
     s_dap_tx_mux = xSemaphoreCreateMutex();
     s_cdc_tx_mux = xSemaphoreCreateMutex();
     s_sys_tx_mux = xSemaphoreCreateMutex();
-    if (!s_dap_rx_q || !s_ack_q || !s_dap_tx_mux || !s_cdc_tx_mux || !s_sys_tx_mux) {
+    if (!s_dap_rx_q || !s_ack_q || !s_cdc_ack_q || !s_dap_tx_mux || !s_cdc_tx_mux || !s_sys_tx_mux) {
         return ESP_ERR_NO_MEM;
     }
+    s_cdc_tx_gen = (uint8_t)((esp_random() & 0xFEU) | 1U);
+    s_cdc_win_count = 0U;
 
     const char *peer_str = (role == WL_ROLE_TRANSMITTER) ? CONFIG_WL_RX_STA_MAC : CONFIG_WL_TX_STA_MAC;
     if (!parse_mac_str(peer_str, s_peer_mac) || !mac_valid(s_peer_mac)) {
@@ -722,49 +752,15 @@ esp_err_t wl_sys_send_credit_update(uint8_t credits)
     return ret;
 }
 
-/* ---- CH_DAP ---- */
-static esp_err_t dap_send_reliable(const uint8_t *payload, uint16_t len,
-                                   uint8_t flags, uint8_t seq, uint8_t gen)
+/* ---- CH_DAP (2-frame RPC: no redundant WL_CH_ACK) ---- */
+static esp_err_t dap_send_frame(const uint8_t *payload, uint16_t len,
+                                uint8_t flags, uint8_t seq, uint8_t gen)
 {
     size_t flen = 0;
-    ESP_RETURN_ON_ERROR(wl_frame_encode(WL_CH_DAP, flags | WL_FLAG_REQ_ACK, seq, gen,
+    ESP_RETURN_ON_ERROR(wl_frame_encode(WL_CH_DAP, flags, seq, gen,
                                         payload, len, s_dap_tx_frame, sizeof(s_dap_tx_frame), &flen),
                         TAG, "dap encode failed");
-
-    for (uint8_t attempt = 0; attempt < WL_DAP_RETRY_MAX; attempt++) {
-        if (s_role == WL_ROLE_RECEIVER && s_abort_poll && s_abort_poll()) {
-            return ESP_ERR_INVALID_STATE;
-        }
-        flush_ack_for(WL_CH_DAP);
-        esp_err_t ret = send_espnow_task_retry(s_dap_tx_frame, flen);
-        if (ret == ESP_OK) {
-            ret = wait_ack(WL_CH_DAP, seq, gen, WL_DAP_ACK_TIMEOUT_MS, NULL);
-            if (ret == ESP_OK) {
-                wl_rate_on_ok();
-                return ESP_OK;
-            }
-            if (ret == ESP_ERR_INVALID_CRC) {
-                s_stats.tx_retry++;
-                wl_rate_on_retry();
-                continue; /* Immediate retry on CRC error */
-            }
-            if (ret == ESP_ERR_INVALID_VERSION || ret == ESP_ERR_INVALID_RESPONSE) {
-                s_stats.tx_fail++;
-                return ret;
-            }
-            if (ret == ESP_ERR_NO_MEM) {
-                s_stats.tx_retry++;
-                vTaskDelay(pdMS_TO_TICKS(20));
-                continue;
-            }
-        }
-        s_stats.tx_retry++;
-        wl_rate_on_retry();
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-
-    s_stats.tx_fail++;
-    return ESP_ERR_TIMEOUT;
+    return send_espnow_task_retry(s_dap_tx_frame, flen);
 }
 
 esp_err_t wl_dap_exchange(const uint8_t *req, uint16_t req_len,
@@ -785,41 +781,70 @@ esp_err_t wl_dap_exchange(const uint8_t *req, uint16_t req_len,
     }
 
     const uint8_t seq = ++s_dap_tx_seq;
-    esp_err_t ret = dap_send_reliable(req, req_len, 0U, seq, gen);
-    if (ret != ESP_OK) {
-        xSemaphoreGive(s_dap_tx_mux);
-        return ret;
-    }
-
     const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms);
-    for (;;) {
-        const TickType_t now = xTaskGetTickCount();
-        const int32_t rem = (int32_t)(deadline - now);
-        if (rem <= 0) {
-            ret = ESP_ERR_TIMEOUT;
-            break;
-        }
-        if (xQueueReceive(s_dap_rx_q, &tmp, (TickType_t)rem) != pdTRUE) {
-            ret = ESP_ERR_TIMEOUT;
-            break;
-        }
-        if (tmp.seq != seq || tmp.gen != gen) {
-            s_stats.rx_drop_stale++;
+    const TickType_t retry_slice = pdMS_TO_TICKS(WL_DAP_RESP_RETRY_MS);
+    esp_err_t ret = ESP_ERR_TIMEOUT;
+
+    for (uint8_t attempt = 0; attempt < WL_DAP_RETRY_MAX; attempt++) {
+        if (dap_send_frame(req, req_len, 0U, seq, gen) != ESP_OK) {
+            s_stats.tx_retry++;
+            wl_rate_on_retry();
+            if ((int32_t)(xTaskGetTickCount() - deadline) >= 0) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
-        if (*resp_len < tmp.len) {
-            *resp_len = tmp.len;
-            ret = ESP_ERR_INVALID_SIZE;
+
+        const TickType_t now0 = xTaskGetTickCount();
+        const int32_t rem_total = (int32_t)(deadline - now0);
+        if (rem_total <= 0) {
             break;
         }
-        if (tmp.len > 0U) {
-            memcpy(resp, tmp.data, tmp.len);
+        const TickType_t slice_end = now0 + (((TickType_t)rem_total < retry_slice) ? (TickType_t)rem_total : retry_slice);
+
+        bool got_resp = false;
+        for (;;) {
+            const TickType_t now = xTaskGetTickCount();
+            const int32_t rem = (int32_t)(slice_end - now);
+            if (rem <= 0) {
+                break;
+            }
+            if (xQueueReceive(s_dap_rx_q, &tmp, (TickType_t)rem) != pdTRUE) {
+                break;
+            }
+            if (tmp.seq != seq || tmp.gen != gen) {
+                s_stats.rx_drop_stale++;
+                continue;
+            }
+            wl_rate_on_ok();
+            if (*resp_len < tmp.len) {
+                *resp_len = tmp.len;
+                ret = ESP_ERR_INVALID_SIZE;
+            } else {
+                if (tmp.len > 0U) {
+                    memcpy(resp, tmp.data, tmp.len);
+                }
+                *resp_len = tmp.len;
+                ret = ESP_OK;
+            }
+            got_resp = true;
+            break;
         }
-        *resp_len = tmp.len;
-        ret = ESP_OK;
-        break;
+
+        if (got_resp) {
+            break;
+        }
+        s_stats.tx_retry++;
+        wl_rate_on_retry();
+        if ((int32_t)(xTaskGetTickCount() - deadline) >= 0) {
+            break;
+        }
     }
 
+    if (ret == ESP_ERR_TIMEOUT) {
+        s_stats.tx_fail++;
+    }
     xSemaphoreGive(s_dap_tx_mux);
     return ret;
 }
@@ -856,8 +881,8 @@ esp_err_t wl_dap_recv_request(uint8_t *req, uint16_t *req_len,
             s_dap_resend_req = false;
             xSemaphoreTake(s_dap_tx_mux, portMAX_DELAY);
             if (s_dap_resp_cache_valid) {
-                (void)dap_send_reliable(s_dap_resp_cache_buf, s_dap_resp_cache_len,
-                                        WL_FLAG_IS_RESP, s_dap_resp_cache_seq, s_dap_resp_cache_gen);
+                (void)dap_send_frame(s_dap_resp_cache_buf, s_dap_resp_cache_len,
+                                     WL_FLAG_IS_RESP, s_dap_resp_cache_seq, s_dap_resp_cache_gen);
             }
             xSemaphoreGive(s_dap_tx_mux);
         }
@@ -901,7 +926,7 @@ esp_err_t wl_dap_send_response(const uint8_t *resp, uint16_t resp_len,
     s_dap_resp_cache_len = resp_len;
     s_dap_resp_cache_valid = true;
 
-    const esp_err_t ret = dap_send_reliable(resp, resp_len, WL_FLAG_IS_RESP, seq, gen);
+    const esp_err_t ret = dap_send_frame(resp, resp_len, WL_FLAG_IS_RESP, seq, gen);
     if (ret != ESP_OK) {
         /* Clear guard so host retry can re-execute instead of deadlocking */
         portENTER_CRITICAL(&s_guard_mux);
@@ -912,7 +937,110 @@ esp_err_t wl_dap_send_response(const uint8_t *resp, uint16_t resp_len,
     return ret;
 }
 
-/* ---- CH_CDC_DATA / CH_CDC_CTRL ---- */
+/* ---- CH_CDC_DATA (Go-Back-N sliding window W=4) / CH_CDC_CTRL ---- */
+static bool cdc_drain_acks(TickType_t wait_ticks)
+{
+    bool need_retx = false;
+    wl_ack_item_t item;
+    if (xQueueReceive(s_cdc_ack_q, &item, wait_ticks) != pdTRUE) {
+        return false;
+    }
+    do {
+        s_peer_cdc_credits = item.credits;
+        if (item.gen != s_cdc_tx_gen || s_cdc_win_count == 0U) {
+            continue;
+        }
+        if (item.code == WL_ACK_OK) {
+            const int8_t diff = (int8_t)(item.seq - s_cdc_win[0].seq);
+            if (diff >= 0 && (uint8_t)diff < s_cdc_win_count) {
+                const uint8_t acked = (uint8_t)((uint8_t)diff + 1U);
+                for (uint8_t i = 0; i < acked; i++) {
+                    wl_rate_on_ok();
+                }
+                const uint8_t remain = (uint8_t)(s_cdc_win_count - acked);
+                if (remain > 0U) {
+                    memmove(&s_cdc_win[0], &s_cdc_win[acked], (size_t)remain * sizeof(wl_cdc_slot_t));
+                }
+                s_cdc_win_count = remain;
+                need_retx = false;
+            }
+        } else if (item.code == WL_ACK_NACK_CRC || item.code == WL_ACK_NACK_FRAME) {
+            need_retx = true;
+        }
+    } while (xQueueReceive(s_cdc_ack_q, &item, 0) == pdTRUE);
+    return need_retx;
+}
+
+static void cdc_retransmit_window(void)
+{
+    if (s_cdc_win_count == 0U) {
+        return;
+    }
+    wl_rate_on_retry();
+    const TickType_t now = xTaskGetTickCount();
+    for (uint8_t i = 0; i < s_cdc_win_count; i++) {
+        wl_cdc_slot_t *slot = &s_cdc_win[i];
+        const bool req_ack = (i == (uint8_t)(s_cdc_win_count - 1U));
+        size_t flen = 0;
+        if (wl_frame_encode(WL_CH_CDC_DATA, req_ack ? WL_FLAG_REQ_ACK : 0U,
+                            slot->seq, s_cdc_tx_gen, slot->payload, slot->payload_len,
+                            s_cdc_tx_frame, sizeof(s_cdc_tx_frame), &flen) == ESP_OK) {
+            (void)send_espnow_task_retry(s_cdc_tx_frame, flen);
+        }
+        slot->ack_requested = req_ack ? 1U : 0U;
+        slot->sent_tick = now;
+        slot->retries++;
+        s_stats.tx_retry++;
+    }
+}
+
+static esp_err_t cdc_flush_locked(uint32_t timeout_ms)
+{
+    (void)cdc_drain_acks(0);
+    if (s_cdc_win_count == 0U) {
+        return ESP_OK;
+    }
+    const TickType_t rto_ticks = pdMS_TO_TICKS(WL_CDC_RTO_MS);
+    const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms);
+
+    while (s_cdc_win_count > 0U) {
+        const TickType_t now = xTaskGetTickCount();
+        const int32_t rem_dl = (int32_t)(deadline - now);
+        if (rem_dl <= 0) {
+            return ESP_ERR_TIMEOUT;
+        }
+        if (s_cdc_win[0].retries >= WL_CDC_RETRY_MAX) {
+            s_cdc_win_count = 0U;
+            s_stats.tx_fail++;
+            return ESP_ERR_TIMEOUT;
+        }
+        const TickType_t elapsed = now - s_cdc_win[0].sent_tick;
+        TickType_t wait_t = (elapsed >= rto_ticks) ? 0 : (rto_ticks - elapsed);
+        if (wait_t > (TickType_t)rem_dl) {
+            wait_t = (TickType_t)rem_dl;
+        }
+        const bool need_retx = cdc_drain_acks(wait_t);
+        if (s_cdc_win_count == 0U) {
+            break;
+        }
+        if (need_retx || (TickType_t)(xTaskGetTickCount() - s_cdc_win[0].sent_tick) >= rto_ticks) {
+            cdc_retransmit_window();
+        }
+    }
+    return ESP_OK;
+}
+
+esp_err_t wl_cdc_flush(uint32_t timeout_ms)
+{
+    if (!s_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    xSemaphoreTake(s_cdc_tx_mux, portMAX_DELAY);
+    const esp_err_t ret = cdc_flush_locked(timeout_ms);
+    xSemaphoreGive(s_cdc_tx_mux);
+    return ret;
+}
+
 esp_err_t wl_cdc_send_data(const uint8_t *data, uint16_t len, uint32_t timeout_ms)
 {
     if (!s_initialized || !data || len == 0U || len > WL_MAX_PAYLOAD_LEN) {
@@ -921,51 +1049,71 @@ esp_err_t wl_cdc_send_data(const uint8_t *data, uint16_t len, uint32_t timeout_m
 
     xSemaphoreTake(s_cdc_tx_mux, portMAX_DELAY);
 
+    const TickType_t rto_ticks = pdMS_TO_TICKS(WL_CDC_RTO_MS);
     const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms);
 
-    /* Wait for peer credit if receiver buffer is full */
-    while (s_peer_cdc_credits == 0U) {
-        if ((int32_t)(xTaskGetTickCount() - deadline) >= 0) {
+    bool need_retx = cdc_drain_acks(0);
+    if (need_retx && s_cdc_win_count > 0U) {
+        cdc_retransmit_window();
+    }
+
+    /* Wait for window space and peer credit; retransmit oldest on RTO */
+    while (s_cdc_win_count >= WL_CDC_WIN_SIZE || s_peer_cdc_credits <= s_cdc_win_count) {
+        const TickType_t now = xTaskGetTickCount();
+        const int32_t rem_dl = (int32_t)(deadline - now);
+        if (rem_dl <= 0) {
             xSemaphoreGive(s_cdc_tx_mux);
             return ESP_ERR_TIMEOUT;
         }
-        vTaskDelay(pdMS_TO_TICKS(5));
-    }
-
-    const uint8_t seq = ++s_cdc_tx_seq;
-    size_t flen = 0;
-    esp_err_t ret = wl_frame_encode(WL_CH_CDC_DATA, WL_FLAG_REQ_ACK, seq, 0U,
-                                    data, len, s_cdc_tx_frame, sizeof(s_cdc_tx_frame), &flen);
-    if (ret == ESP_OK) {
-        ret = ESP_ERR_TIMEOUT;
-        for (uint8_t attempt = 0; attempt < WL_CDC_RETRY_MAX; attempt++) {
-            flush_ack_for(WL_CH_CDC_DATA);
-            if (send_espnow_task_retry(s_cdc_tx_frame, flen) == ESP_OK) {
-                uint8_t credits = 0;
-                const esp_err_t aw = wait_ack(WL_CH_CDC_DATA, seq, 0U, WL_CDC_ACK_TIMEOUT_MS, &credits);
-                if (aw == ESP_OK) {
-                    wl_rate_on_ok();
-                    ret = ESP_OK;
-                    break;
-                }
-                if (aw == ESP_ERR_INVALID_CRC) {
-                    s_stats.tx_retry++;
-                    wl_rate_on_retry();
-                    continue;
-                }
-            }
-            s_stats.tx_retry++;
-            wl_rate_on_retry();
-            if ((int32_t)(xTaskGetTickCount() - deadline) >= 0) {
-                break;
-            }
+        if (s_cdc_win_count == 0U) {
+            /* Nothing in flight, just waiting for peer credit update */
             vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
+        if (s_cdc_win[0].retries >= WL_CDC_RETRY_MAX) {
+            s_cdc_win_count = 0U;
+            s_stats.tx_fail++;
+            xSemaphoreGive(s_cdc_tx_mux);
+            return ESP_ERR_TIMEOUT;
+        }
+        const TickType_t elapsed = now - s_cdc_win[0].sent_tick;
+        TickType_t wait_t = (elapsed >= rto_ticks) ? 0 : (rto_ticks - elapsed);
+        if (wait_t > (TickType_t)rem_dl) {
+            wait_t = (TickType_t)rem_dl;
+        }
+        need_retx = cdc_drain_acks(wait_t);
+        if (s_cdc_win_count > 0U &&
+            (need_retx || (TickType_t)(xTaskGetTickCount() - s_cdc_win[0].sent_tick) >= rto_ticks)) {
+            cdc_retransmit_window();
         }
     }
 
+    const uint8_t seq = ++s_cdc_tx_seq;
+    wl_cdc_slot_t *slot = &s_cdc_win[s_cdc_win_count++];
+    slot->seq = seq;
+    slot->payload_len = len;
+    slot->retries = 0U;
+    memcpy(slot->payload, data, len);
+
+    const bool req_ack = (len < 1024U) || (data[len - 1U] == 0xC0U) ||
+                         ((seq & 1U) == 0U) || (s_cdc_win_count >= 3U) ||
+                         (s_peer_cdc_credits <= (uint8_t)(s_cdc_win_count + 2U));
+    slot->ack_requested = req_ack ? 1U : 0U;
+    slot->sent_tick = xTaskGetTickCount();
+
+    size_t flen = 0;
+    esp_err_t ret = wl_frame_encode(WL_CH_CDC_DATA, req_ack ? WL_FLAG_REQ_ACK : 0U,
+                                    seq, s_cdc_tx_gen, slot->payload, len,
+                                    s_cdc_tx_frame, sizeof(s_cdc_tx_frame), &flen);
     if (ret != ESP_OK) {
+        s_cdc_win_count--;
         s_stats.tx_fail++;
+    } else if (send_espnow_task_retry(s_cdc_tx_frame, flen) != ESP_OK) {
+        /* Leave in window so RTO retriggers transmission */
+        s_stats.tx_retry++;
+        slot->sent_tick = xTaskGetTickCount() - rto_ticks;
     }
+
     xSemaphoreGive(s_cdc_tx_mux);
     return ret;
 }
@@ -977,6 +1125,9 @@ esp_err_t wl_cdc_send_ctrl(uint8_t cmd, const void *payload, uint16_t len, uint3
     }
 
     xSemaphoreTake(s_cdc_tx_mux, portMAX_DELAY);
+
+    /* Strict barrier: ensure all in-flight CDC data is ACKed before baud/DTR/RTS */
+    (void)cdc_flush_locked(timeout_ms);
 
     uint8_t buf[64];
     buf[0] = cmd;

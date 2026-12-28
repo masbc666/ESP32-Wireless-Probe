@@ -80,6 +80,7 @@ void wl_dap_set_abort_poll(bool (*fn)(void));
 
 /* ---- CH_CDC_DATA / CH_CDC_CTRL ---- */
 esp_err_t wl_cdc_send_data(const uint8_t *data, uint16_t len, uint32_t timeout_ms);
+esp_err_t wl_cdc_flush(uint32_t timeout_ms);
 esp_err_t wl_cdc_send_ctrl(uint8_t cmd, const void *payload, uint16_t len, uint32_t timeout_ms);
 
 #ifdef __cplusplus

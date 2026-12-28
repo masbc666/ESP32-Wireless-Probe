@@ -393,6 +393,46 @@ static uint16_t cmd_transfer(const uint8_t *req, uint16_t req_len, uint8_t *resp
                 if ((ack == DAP_TRANSFER_OK) && ((data & s_tcfg.match_mask) != match_val)) {
                     ack |= DAP_TRANSFER_MISMATCH;
                 }
+            } else if ((rv & DAP_TRANSFER_APnDP) && !(rv & DAP_TRANSFER_TIMESTAMP) &&
+                       req_cnt > 0U && in < req_len && (out + 8U) <= DAP_PACKET_SIZE &&
+                       ((req[in] & (DAP_TRANSFER_RnW | DAP_TRANSFER_APnDP)) == (DAP_TRANSFER_RnW | DAP_TRANSFER_APnDP)) &&
+                       !(req[in] & (DAP_TRANSFER_MATCH_VALUE | DAP_TRANSFER_TIMESTAMP))) {
+                /* Pipeline consecutive normal AP reads (N+1 bus transfers instead of 2N) */
+                ack = transfer_retry(rv, &data, &ts);
+                if (ack != DAP_TRANSFER_OK) {
+                    resp_val = ack;
+                    resp_cnt++;
+                    break;
+                }
+                while (req_cnt > 0U && !s_transfer_abort && in < req_len && (out + 8U) <= DAP_PACKET_SIZE) {
+                    const uint8_t cur_rv = req[in];
+                    if (((cur_rv & (DAP_TRANSFER_RnW | DAP_TRANSFER_APnDP)) != (DAP_TRANSFER_RnW | DAP_TRANSFER_APnDP)) ||
+                        (cur_rv & (DAP_TRANSFER_MATCH_VALUE | DAP_TRANSFER_TIMESTAMP))) {
+                        break;
+                    }
+                    in++;
+                    req_cnt--;
+                    ack = transfer_retry(cur_rv, &data, &ts);
+                    if (ack != DAP_TRANSFER_OK) {
+                        resp_val = ack;
+                        resp_cnt++;
+                        break;
+                    }
+                    append_u32(resp, &out, data);
+                    resp_cnt++;
+                }
+                if (ack == DAP_TRANSFER_OK && !s_transfer_abort) {
+                    ack = transfer_retry((uint8_t)(DP_RDBUFF | DAP_TRANSFER_RnW), &data, &ts);
+                    if (ack == DAP_TRANSFER_OK) {
+                        append_u32(resp, &out, data);
+                    }
+                    resp_val = ack;
+                    resp_cnt++;
+                }
+                if (ack != DAP_TRANSFER_OK) {
+                    break;
+                }
+                continue;
             } else {
                 ack = read_register(rv, &data, &ts);
                 if (ack == DAP_TRANSFER_OK) {
@@ -461,29 +501,58 @@ static uint16_t cmd_transfer_block(const uint8_t *req, uint16_t req_len, uint8_t
         return 4U;
     }
 
-    while ((req_cnt-- != 0U) && !s_transfer_abort && out < DAP_PACKET_SIZE) {
-        uint32_t data = 0;
-        uint32_t ts = 0;
-        if (rv & DAP_TRANSFER_RnW) {
-            resp_val = read_register(rv, &data, &ts);
+    if ((rv & DAP_TRANSFER_RnW) && (rv & DAP_TRANSFER_APnDP)) {
+        /* Pipelined AP block read: post first read, then N-1 reads + final RDBUFF */
+        const uint16_t max_words = (DAP_PACKET_SIZE > out) ? (uint16_t)((DAP_PACKET_SIZE - out) / 4U) : 0U;
+        const uint16_t count = (req_cnt < max_words) ? req_cnt : max_words;
+        if (count > 0U && !s_transfer_abort) {
+            uint32_t data = 0;
+            uint32_t ts = 0;
+            resp_val = transfer_retry(rv, &data, &ts);
             if (resp_val == DAP_TRANSFER_OK) {
-                if (!append_u32(resp, &out, data)) {
-                    break;
+                for (uint16_t i = 1U; i < count && !s_transfer_abort; i++) {
+                    resp_val = transfer_retry(rv, &data, &ts);
+                    if (resp_val != DAP_TRANSFER_OK) {
+                        break;
+                    }
+                    if (!append_u32(resp, &out, data)) {
+                        break;
+                    }
+                    resp_cnt++;
+                }
+                if (resp_val == DAP_TRANSFER_OK && !s_transfer_abort) {
+                    resp_val = transfer_retry((uint8_t)(DP_RDBUFF | DAP_TRANSFER_RnW), &data, &ts);
+                    if (resp_val == DAP_TRANSFER_OK && append_u32(resp, &out, data)) {
+                        resp_cnt++;
+                    }
                 }
             }
-        } else {
-            if ((uint32_t)(in + 4U) > req_len) {
-                resp_val = DAP_TRANSFER_ERROR;
+        }
+    } else {
+        while ((req_cnt-- != 0U) && !s_transfer_abort && out < DAP_PACKET_SIZE) {
+            uint32_t data = 0;
+            uint32_t ts = 0;
+            if (rv & DAP_TRANSFER_RnW) {
+                resp_val = read_register(rv, &data, &ts);
+                if (resp_val == DAP_TRANSFER_OK) {
+                    if (!append_u32(resp, &out, data)) {
+                        break;
+                    }
+                }
+            } else {
+                if ((uint32_t)(in + 4U) > req_len) {
+                    resp_val = DAP_TRANSFER_ERROR;
+                    break;
+                }
+                data = read_u32(&req[in]);
+                in = (uint16_t)(in + 4U);
+                resp_val = transfer_retry(rv, &data, &ts);
+            }
+            if (resp_val != DAP_TRANSFER_OK) {
                 break;
             }
-            data = read_u32(&req[in]);
-            in = (uint16_t)(in + 4U);
-            resp_val = transfer_retry(rv, &data, &ts);
+            resp_cnt++;
         }
-        if (resp_val != DAP_TRANSFER_OK) {
-            break;
-        }
-        resp_cnt++;
     }
 
     resp[1] = (uint8_t)(resp_cnt & 0xFFU);

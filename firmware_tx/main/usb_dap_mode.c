@@ -635,5 +635,22 @@ bool usb_dap_mode_cycle_packet_size(uint16_t *new_size, bool *new_compat)
     return true;
 }
 
+bool usb_dap_mode_set_packet_size(uint16_t packet_size, bool compat)
+{
+    if (s_size_locked || s_controls_locked) {
+        return false;
+    }
+    if (packet_size != 64U && packet_size != 256U && packet_size != 1024U) {
+        return false;
+    }
+    s_pkt_size = packet_size;
+    s_pkt_compat = (packet_size > 64U) ? compat : false;
+    portENTER_CRITICAL_SAFE(&s_usb_mux);
+    acc_reset();
+    portEXIT_CRITICAL_SAFE(&s_usb_mux);
+    app_state_set_dap_mode(s_pkt_size, s_pkt_compat);
+    return true;
+}
+
 bool usb_dap_mode_are_controls_locked(void) { return s_controls_locked; }
 bool usb_dap_mode_is_size_locked(void) { return s_size_locked; }

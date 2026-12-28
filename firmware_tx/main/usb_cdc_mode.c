@@ -25,7 +25,7 @@ static const char *TAG = "usb_cdc";
 #define USBD_CDC_PID           0x8301U
 #define USBD_CDC_CONFIG_SIZE   (9 + CDC_ACM_DESCRIPTOR_LEN)
 
-#define CDC_SB_SIZE            16384U
+#define CDC_SB_SIZE            24576U
 #define CDC_OUT_PAUSE_THRESH   2048U
 #define CDC_CREDIT_UNIT        1440U
 
@@ -349,6 +349,7 @@ static void cdc_tx_task(void *arg)
         /* 3. Coalesce outgoing PC bytes into up to WL_MAX_PAYLOAD_LEN (1440B) chunks */
         size_t got = xStreamBufferReceive(s_tx_sb, chunk, sizeof(chunk), pdMS_TO_TICKS(10));
         if (got == 0U) {
+            (void)wl_cdc_flush(80);
             continue;
         }
         /* Flush short SLIP frames immediately (0ms coalesce) to cut esptool RTT */
@@ -385,7 +386,7 @@ static void cdc_in_pump_task(void *arg)
             s_in_busy = true;
             usbd_ep_start_write(TX_USB_BUS_ID, CDC_IN_EP, s_in_buf, (uint32_t)n);
             const uint8_t c = compute_credits();
-            if (last_credits <= 1U && c >= 4U) {
+            if (last_credits <= 3U && c >= 6U) {
                 (void)wl_sys_send_credit_update(c);
             }
             last_credits = c;

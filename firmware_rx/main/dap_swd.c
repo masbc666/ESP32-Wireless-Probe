@@ -1,33 +1,48 @@
 #include "dap_swd.h"
 
 #include "dap_gpio.h"
+#include "esp_attr.h"
 #include "esp_timer.h"
 
 static inline void swd_clock_cycle(void)
 {
-    dap_swclk_clr();
+    GPIO.out1_w1tc.val = DAP_MASK_SWCLK;
     dap_delay_half_period();
-    dap_swclk_set();
+    GPIO.out1_w1ts.val = DAP_MASK_SWCLK;
     dap_delay_half_period();
+}
+
+static inline void swd_write_bit_fast(uint32_t bit)
+{
+    if (bit) {
+        GPIO.out1_w1ts.val = DAP_MASK_SWDIO;
+        GPIO.out1_w1tc.val = DAP_MASK_SWCLK;
+    } else {
+        GPIO.out1_w1tc.val = (DAP_MASK_SWDIO | DAP_MASK_SWCLK);
+    }
+    dap_delay_half_period();
+    GPIO.out1_w1ts.val = DAP_MASK_SWCLK;
+    dap_delay_half_period();
+}
+
+static inline uint32_t swd_read_bit_fast(void)
+{
+    GPIO.out1_w1tc.val = DAP_MASK_SWCLK;
+    dap_delay_half_period();
+    const uint32_t bit = (GPIO.in1.val & DAP_MASK_SWDIO) ? 1U : 0U;
+    GPIO.out1_w1ts.val = DAP_MASK_SWCLK;
+    dap_delay_half_period();
+    return bit;
 }
 
 static inline void swd_write_bit(uint32_t bit)
 {
-    dap_swdio_write(bit);
-    dap_swclk_clr();
-    dap_delay_half_period();
-    dap_swclk_set();
-    dap_delay_half_period();
+    swd_write_bit_fast(bit & 1U);
 }
 
 static inline uint32_t swd_read_bit(void)
 {
-    dap_swclk_clr();
-    dap_delay_half_period();
-    const uint32_t bit = dap_swdio_read();
-    dap_swclk_set();
-    dap_delay_half_period();
-    return bit;
+    return swd_read_bit_fast();
 }
 
 static inline void swd_turnaround(const dap_transfer_config_t *cfg)
@@ -93,44 +108,44 @@ void dap_swd_sequence(uint8_t info, const uint8_t *swdo, uint8_t *swdi)
     }
 }
 
-uint8_t dap_swd_transfer(uint8_t request, uint32_t *data,
-                         const dap_transfer_config_t *config,
-                         uint32_t *timestamp)
+IRAM_ATTR uint8_t dap_swd_transfer(uint8_t request, uint32_t *data,
+                                   const dap_transfer_config_t *config,
+                                   uint32_t *timestamp)
 {
     uint32_t parity = 0;
     dap_swdio_out_en();
 
     /* Start bit */
-    swd_write_bit(1U);
+    swd_write_bit_fast(1U);
     /* APnDP, RnW, A2, A3 */
     for (uint32_t i = 0; i < 4U; i++) {
         const uint32_t b = (request >> i) & 1U;
-        swd_write_bit(b);
+        swd_write_bit_fast(b);
         parity += b;
     }
     /* Parity, Stop(0), Park(1) */
-    swd_write_bit(parity & 1U);
-    swd_write_bit(0U);
-    swd_write_bit(1U);
+    swd_write_bit_fast(parity & 1U);
+    swd_write_bit_fast(0U);
+    swd_write_bit_fast(1U);
 
     /* Turnaround & ACK */
     dap_swdio_out_dis();
     swd_turnaround(config);
 
-    uint32_t ack = swd_read_bit();
-    ack |= swd_read_bit() << 1;
-    ack |= swd_read_bit() << 2;
+    uint32_t ack = swd_read_bit_fast();
+    ack |= swd_read_bit_fast() << 1;
+    ack |= swd_read_bit_fast() << 2;
 
     if (ack == DAP_TRANSFER_OK) {
         if (request & DAP_TRANSFER_RnW) {
             uint32_t val = 0;
             parity = 0;
             for (uint32_t i = 0; i < 32U; i++) {
-                const uint32_t b = swd_read_bit();
+                const uint32_t b = swd_read_bit_fast();
                 val |= b << i;
                 parity += b;
             }
-            const uint32_t pbit = swd_read_bit();
+            const uint32_t pbit = swd_read_bit_fast();
             if (((parity ^ pbit) & 1U) != 0U) {
                 ack = DAP_TRANSFER_ERROR;
             }
@@ -146,10 +161,10 @@ uint8_t dap_swd_transfer(uint8_t request, uint32_t *data,
             parity = 0;
             for (uint32_t i = 0; i < 32U; i++) {
                 const uint32_t b = (val >> i) & 1U;
-                swd_write_bit(b);
+                swd_write_bit_fast(b);
                 parity += b;
             }
-            swd_write_bit(parity & 1U);
+            swd_write_bit_fast(parity & 1U);
         }
 
         if (timestamp) {

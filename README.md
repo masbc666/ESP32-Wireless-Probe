@@ -1,5 +1,7 @@
 # ESP32-S3 Wireless Probe
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 基于两块 **ESP32-S3（8MB Embedded Flash，无 PSRAM）** 与 **ESP-IDF 6.1.1** 的无线烧录调试工具。
 
 ## 功能特性
@@ -111,3 +113,7 @@ python -m esptool -p <CDC_PORT> -b 1500000 chip-id
 - 架构与队列/缓冲详解：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - 需求与引脚设计：[docs/REQUIREMENTS_AND_DESIGN.md](docs/REQUIREMENTS_AND_DESIGN.md)
 - 测试过程、修复记录与性能基准：[docs/BENCHMARKS_AND_TESTS.md](docs/BENCHMARKS_AND_TESTS.md)
+
+## 许可证
+
+本项目自研代码与文档采用 **[MIT + No Capture License (MITNC-1.1)](LICENSE)**（`LicenseRef-MITNC-1.1`，源码可用协议，详见 [the-shop/mitnc](https://github.com/the-shop/mitnc)）。第三方组件依赖遵循各自上游许可证。

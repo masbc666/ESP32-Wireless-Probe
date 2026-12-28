@@ -239,7 +239,26 @@ esp32wirelessprobe/
 - **结论**：在 20 dBm 近场同频满载占用空口时，对端 MAC 过滤 + CRC32 + stop-and-wait 重传/去重机制**全程保持 `fail=0, crc=0` 且数据哈希 100% 一致**；吞吐仅随空口竞争平滑降速（CDC 仍保持 87% 速率，SWD 在极限 1470B 阻塞下平滑拉长耗时但不掉线、不出错）。
 - 注：首次 `B3` 测试脚本设置了 `45 s` 超时在 Flash dump `4096B` 处中断，放宽至 `120 s` 后完整跑通（`57.60 s`）；测试结束后已通过 `COM8` 发送 `STOP` 关闭干扰源。
 
-### 7.8 待人工实机复测项
+### 7.8 超大镜像无线烧录压测（ESP32-S31 Linux BSP，2026-12-28）
+- **目标设备**：`ESP32-S31NRV16 (v0.0)`，`MAC 30:ed:a0:f4:61:be`，`64MB Flash`（Winbond W25Q512JVEIQ `ef:4020`），`16MB PSRAM`，经 `CH343 (1A86:55D3)` 接入 RX `USB2`。
+- **烧录命令**：`esptool v5.7.0 --chip esp32s31 -p COM8 -b 460800 --before default-reset --after hard-reset write-flash --flash-mode dio --flash-freq 80m --flash-size 64MB`（`E:\ESP32IDF\esp32s31-linux\out` 全部 6 个分区）。
+
+| 偏移 | 文件 | 原始大小 (B) | 压缩传输 (B) | 耗时 (s) | 速率 (kbit/s) | 校验 |
+| :--- | :--- | ---: | ---: | ---: | ---: | :---: |
+| `0x00002000` | `spl_app.bin` | 39,968 | 24,791 | 1.6 | 194.6 | Verified |
+| `0x0000e000` | `u-boot.itb` | 271,284 | 150,480 | 9.3 | 234.0 | Verified |
+| `0x0005e000` | `esp32s31-64mb.dtb` | 29,988 | 7,016 | 0.7 | 331.6 | Verified |
+| `0x0006e000` | `radio.bin` | 1,565,104 | 913,922 | 55.6 | 225.4 | Verified |
+| `0x00400000` | `xipImage` | 6,028,748 | 3,403,582 | 206.1 | 234.1 | Verified |
+| `0x00a00000` | `rootfs.squashfs` | 5,525,504 | 5,523,043 | 336.6 | 131.3 | Verified |
+
+- **汇总**：原始 **`13,460,596 B`（`12.84 MiB`）** / 压缩 **`10,022,834 B`（`9.56 MiB`）**，写入累计 `609.9 s` / 总墙钟 `642.82 s`（`10m 42.82s`），等效原始平均速率 **`167.5 kbit/s`**（压缩线上 **`124.7 kbit/s`**）。
+- **无线链路增量统计（全程 10.13 MB 零错误）**：
+  - RX (`COM5`)：`tx_ok +12,587`、`rx_ok +11,923`、**`retry +0`、`fail +0`、`crc +0`、`dup +0`**
+  - TX (`COM6`)：`tx +10,126,529 B`、`rx +17,202 B`、`rssi=-26→-27 dBm`
+- **启动验证**：硬复位后通过无线 `COM8`（`115200`）完整收到 Linux 启动日志至 **`esp32-s31-64mb login:`**（含 `radio` XIP、`wifi` + `bluetooth hci0`、`dma2d/jpeg/ppa/cam` 模块加载及 `udhcpc`）。
+
+### 7.9 待人工实机复测项
 - 目标板直连原生 `ESP-USB (303A:1001)`（无桥接芯片）及 CH340/FTDI 开发板的 `esptool` 无线烧录复测。
 - 目标板 JTAG 接口（`IO38..42`）连接实测。
 

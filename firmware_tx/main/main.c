@@ -105,7 +105,7 @@ static void sys_task(void *arg)
 
 void app_main(void)
 {
-    ESP_LOGI(TAG, "=== ESP32-S3 Wireless Probe Transmitter v3.1 (IDF 6.1.1) ===");
+    ESP_LOGI(TAG, "=== ESP32-S3 Wireless Probe Transmitter v3.2 (IDF 6.1.1) ===");
 
     ESP_ERROR_CHECK(app_settings_init());
     app_settings_t cfg;

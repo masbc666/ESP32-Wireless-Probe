@@ -12,6 +12,9 @@ static inline void swd_clock_cycle(void)
     dap_delay_half_period();
 }
 
+/* IRAM-resident Bank-1 GPIO SWD bit helpers.
+ * Writing a 0-bit clears SWDIO and SWCLK in a single out1_w1tc register write,
+ * keeping full half-period setup time before the rising SWCLK sample edge. */
 static inline void swd_write_bit_fast(uint32_t bit)
 {
     if (bit) {

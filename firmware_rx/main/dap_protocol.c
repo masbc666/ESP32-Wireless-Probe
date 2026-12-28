@@ -397,7 +397,10 @@ static uint16_t cmd_transfer(const uint8_t *req, uint16_t req_len, uint8_t *resp
                        req_cnt > 0U && in < req_len && (out + 8U) <= DAP_PACKET_SIZE &&
                        ((req[in] & (DAP_TRANSFER_RnW | DAP_TRANSFER_APnDP)) == (DAP_TRANSFER_RnW | DAP_TRANSFER_APnDP)) &&
                        !(req[in] & (DAP_TRANSFER_MATCH_VALUE | DAP_TRANSFER_TIMESTAMP))) {
-                /* Pipeline consecutive normal AP reads (N+1 bus transfers instead of 2N) */
+                /* Pipeline consecutive normal AP reads (N+1 bus transfers instead of 2N).
+                 * ARM ADIv5 returns the result of the previous AP read on each subsequent
+                 * AP read, finished by a final DP_RDBUFF read. Require (out + 8U) bytes
+                 * free so both the current word and trailing RDBUFF word fit cleanly. */
                 ack = transfer_retry(rv, &data, &ts);
                 if (ack != DAP_TRANSFER_OK) {
                     resp_val = ack;
@@ -502,7 +505,8 @@ static uint16_t cmd_transfer_block(const uint8_t *req, uint16_t req_len, uint8_t
     }
 
     if ((rv & DAP_TRANSFER_RnW) && (rv & DAP_TRANSFER_APnDP)) {
-        /* Pipelined AP block read: post first read, then N-1 reads + final RDBUFF */
+        /* Pipelined AP block read: post read #0 (discards stale RDBUFF), then issue
+         * N-1 AP reads yielding words 0..N-2, followed by one DP_RDBUFF for word N-1. */
         const uint16_t max_words = (DAP_PACKET_SIZE > out) ? (uint16_t)((DAP_PACKET_SIZE - out) / 4U) : 0U;
         const uint16_t count = (req_cnt < max_words) ? req_cnt : max_words;
         if (count > 0U && !s_transfer_abort) {

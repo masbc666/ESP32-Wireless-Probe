@@ -20,7 +20,6 @@
 static const char *TAG = "wl";
 
 #define WL_ONLINE_TIMEOUT_US      3500000LL
-#define WL_DAP_ACK_TIMEOUT_MS     80U
 #define WL_DAP_RESP_RETRY_MS      220U
 #define WL_DAP_RETRY_MAX          12U
 #define WL_CDC_ACK_TIMEOUT_MS     60U
@@ -30,6 +29,10 @@ static const char *TAG = "wl";
 #define WL_SYS_ACK_TIMEOUT_MS     120U
 #define WL_SYS_RETRY_MAX          8U
 
+/* 4-tier ESP-NOW PHY adaptive rate control with hysteresis:
+ *   tier 0 (1M-11b) <-> tier 1 (6M-11g) <-> tier 2 (MCS2-19.5M) <-> tier 3 (MCS5-52M).
+ * Step down after WL_RATE_DOWN_RETRIES consecutive retries/bursts;
+ * step up only after WL_RATE_UP_OK_COUNT consecutive OKs with RSSI > -68 dBm. */
 #define WL_RATE_TIER_DEFAULT      3U
 #define WL_RATE_TIER_COUNT        4U
 #define WL_RATE_DOWN_RETRIES      3U
@@ -752,7 +755,11 @@ esp_err_t wl_sys_send_credit_update(uint8_t credits)
     return ret;
 }
 
-/* ---- CH_DAP (2-frame RPC: no redundant WL_CH_ACK) ---- */
+/* ---- CH_DAP (2-frame RPC: no redundant WL_CH_ACK) ----
+ * Each DAP command uses 2 wireless frames (request -> response) instead of 4.
+ * On timeout (WL_DAP_RESP_RETRY_MS), TX resends the same (seq, gen); RX uses
+ * its duplicate guard (s_dap_guard_*) and cached response (s_dap_resp_cache_*)
+ * to avoid re-executing side effects while recovering from lost responses. */
 static esp_err_t dap_send_frame(const uint8_t *payload, uint16_t len,
                                 uint8_t flags, uint8_t seq, uint8_t gen)
 {
@@ -937,7 +944,12 @@ esp_err_t wl_dap_send_response(const uint8_t *resp, uint16_t resp_len,
     return ret;
 }
 
-/* ---- CH_CDC_DATA (Go-Back-N sliding window W=4) / CH_CDC_CTRL ---- */
+/* ---- CH_CDC_DATA (Go-Back-N sliding window W=4) / CH_CDC_CTRL ----
+ * Sender keeps up to 4 un-ACKed chunks in s_cdc_win[] tagged with a random odd
+ * session generation (s_cdc_tx_gen) so a peer reboot resyncs cleanly. Receiver
+ * accepts strictly in-order frames and returns cumulative ACKs carrying free
+ * buffer credits. CH_CDC_CTRL calls cdc_flush_locked() first as a strict
+ * barrier before changing target baud rate, DTR/RTS, or BREAK. */
 static bool cdc_drain_acks(TickType_t wait_ticks)
 {
     bool need_retx = false;

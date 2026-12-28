@@ -1,6 +1,8 @@
 # Build & Flash artifacts
 build/
 **/build/
+build_*/
+**/build_*/
 managed_components/
 **/managed_components/
 dependencies.lock

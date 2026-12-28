@@ -25,9 +25,9 @@ static const char *TAG = "usb_cdc";
 #define USBD_CDC_PID           0x8301U
 #define USBD_CDC_CONFIG_SIZE   (9 + CDC_ACM_DESCRIPTOR_LEN)
 
-#define CDC_SB_SIZE            24576U
-#define CDC_OUT_PAUSE_THRESH   2048U
-#define CDC_CREDIT_UNIT        1440U
+#define CDC_SB_SIZE            24576U  /* 24 KiB absorbs Go-Back-N W=4 bursts (17 credits) */
+#define CDC_OUT_PAUSE_THRESH   2048U   /* NAK backpressure threshold on FS OUT endpoint */
+#define CDC_CREDIT_UNIT        1440U   /* Matches WL_MAX_PAYLOAD_LEN */
 
 typedef enum {
     CDC_CTRL_EVT_LINE_CODING = 1,
@@ -243,7 +243,8 @@ static void cdc_out_cb(uint8_t busid, uint8_t ep, uint32_t nbytes)
         (void)xStreamBufferSendFromISR(s_tx_sb, s_out_buf, nbytes, &hpw);
     }
     if (xStreamBufferSpacesAvailable(s_tx_sb) < CDC_OUT_PAUSE_THRESH) {
-        /* Hardware NAK backpressure: stop arming OUT until buffer drains */
+        /* Hardware NAK backpressure: stop arming OUT until buffer drains.
+         * Keep read length at CDC_MAX_MPS (64B) so DWC2 delivers clean packets. */
         s_out_paused = true;
     } else {
         s_out_paused = false;
@@ -346,13 +347,14 @@ static void cdc_tx_task(void *arg)
             portEXIT_CRITICAL_SAFE(&s_cdc_mux);
         }
 
-        /* 3. Coalesce outgoing PC bytes into up to WL_MAX_PAYLOAD_LEN (1440B) chunks */
+        /* 3. Coalesce outgoing PC bytes into up to WL_MAX_PAYLOAD_LEN (1440B) chunks.
+         * On idle timeout, flush any un-ACKed sliding-window tail promptly. */
         size_t got = xStreamBufferReceive(s_tx_sb, chunk, sizeof(chunk), pdMS_TO_TICKS(10));
         if (got == 0U) {
             (void)wl_cdc_flush(80);
             continue;
         }
-        /* Flush short SLIP frames immediately (0ms coalesce) to cut esptool RTT */
+        /* Flush short SLIP frames (tail byte 0xC0) with 0 ms wait to cut esptool RTT */
         if (!(got <= 64U && chunk[got - 1U] == 0xC0U)) {
             while (got < sizeof(chunk)) {
                 if (uxQueueMessagesWaiting(s_ctrl_q) > 0U) {

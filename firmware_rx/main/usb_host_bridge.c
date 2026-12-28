@@ -17,11 +17,13 @@
 
 static const char *TAG = "usb_bridge";
 
-#define BRIDGE_BUF_SIZE        24576U
+#define BRIDGE_BUF_SIZE        24576U  /* 24 KiB per direction for sliding-window bursts */
 #define BRIDGE_CHUNK_SIZE      WL_MAX_PAYLOAD_LEN
 #define CREDIT_UNIT            1440U
 #define USB_CDC_IO_BUF_SIZE    1536U
 
+/* Serial interface selection priority on multi-interface HUB boards (e.g. CH334F):
+ * dedicated UART bridges > ESP32 native USB-Serial/JTAG > generic CDC-ACM. */
 #define PRIO_CDC_GENERIC       1U
 #define PRIO_ESP_USB           2U
 #define PRIO_UART_BRIDGE       3U
@@ -402,6 +404,7 @@ static void handle_ctrl_evt(const ctrl_evt_t *evt)
     if (evt->cmd == WL_CDC_CTRL_LINE_CODING && evt->len >= sizeof(probe_line_coding_t)) {
         memcpy(&s_cached_lc, evt->payload, sizeof(s_cached_lc));
         s_have_lc = true;
+        /* Deduplicate redundant LINE_CODING sent by host drivers (e.g. Windows usbser.sys) */
         if (s_dev_hdl && s_applied_lc_valid &&
             memcmp(&s_cached_lc, &s_applied_lc, sizeof(s_cached_lc)) == 0) {
             return;

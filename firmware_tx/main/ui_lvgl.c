@@ -118,7 +118,7 @@ static void lv_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
 static void toast_hide_cb(lv_timer_t *t)
 {
     if (s_toast) {
-        lv_obj_add_flag(s_toast, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_hidden(s_toast, true);
     }
     s_toast_timer = NULL;
     lv_timer_delete(t);
@@ -130,7 +130,7 @@ static void toast_show(const char *text)
         return;
     }
     lv_label_set_text(s_toast, text);
-    lv_obj_remove_flag(s_toast, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(s_toast, false);
     lv_obj_move_foreground(s_toast);
     if (s_toast_timer) {
         lv_timer_delete(s_toast_timer);
@@ -147,7 +147,7 @@ static void style_card(lv_obj_t *obj, uint32_t bg, uint32_t border)
     lv_obj_set_style_border_width(obj, 2, LV_PART_MAIN);
     lv_obj_set_style_radius(obj, 10, LV_PART_MAIN);
     lv_obj_set_style_pad_all(obj, 0, LV_PART_MAIN);
-    lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollable(obj, false);
 }
 
 static void style_btn_pressed(lv_obj_t *btn, uint32_t pressed_bg)
@@ -224,9 +224,9 @@ static void refresh_status_cb(lv_timer_t *t)
     if (st.mode == PROBE_MODE_DAP) {
         style_card(s_mode_btn, 0x132A46, 0x38BDF8);
         lv_label_set_text(s_mode_label, "DAP / JTAG");
-        lv_obj_remove_flag(s_pkt_btn, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_remove_flag(s_state_box, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_isp_card, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_hidden(s_pkt_btn, false);
+        lv_obj_set_hidden(s_state_box, false);
+        lv_obj_set_hidden(s_isp_card, true);
 
         char pbuf[24];
         snprintf(pbuf, sizeof(pbuf), st.dap_compat ? "PKT: %uB-C" : "PKT: %uB",
@@ -249,9 +249,9 @@ static void refresh_status_cb(lv_timer_t *t)
     } else {
         style_card(s_mode_btn, 0x2E1A47, 0xA855F7);
         lv_label_set_text(s_mode_label, "USB ISP");
-        lv_obj_add_flag(s_pkt_btn, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(s_state_box, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_remove_flag(s_isp_card, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_hidden(s_pkt_btn, true);
+        lv_obj_set_hidden(s_state_box, true);
+        lv_obj_set_hidden(s_isp_card, false);
 
         char tbuf[44];
         if (st.target.connected) {
@@ -280,7 +280,7 @@ static void build_widgets(void)
 {
     lv_obj_t *scr = lv_screen_active();
     lv_obj_set_style_bg_color(scr, lv_color_hex(0x0B1120), LV_PART_MAIN);
-    lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollable(scr, false);
 
     /* Top Status Bar (y=0..32): pure info, zero tiny buttons */
     lv_obj_t *title = lv_label_create(scr);
@@ -349,7 +349,7 @@ static void build_widgets(void)
     lv_obj_set_pos(s_isp_card, 8, 104);
     lv_obj_set_size(s_isp_card, 304, 62);
     style_card(s_isp_card, 0x18132B, 0x7E22CE);
-    lv_obj_add_flag(s_isp_card, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(s_isp_card, true);
 
     s_tgt_label = lv_label_create(s_isp_card);
     lv_obj_set_style_text_font(s_tgt_label, &lv_font_montserrat_14, LV_PART_MAIN);
@@ -376,7 +376,7 @@ static void build_widgets(void)
     lv_obj_set_style_radius(s_toast, 8, LV_PART_MAIN);
     lv_obj_set_style_pad_all(s_toast, 8, LV_PART_MAIN);
     lv_obj_center(s_toast);
-    lv_obj_add_flag(s_toast, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(s_toast, true);
 }
 
 void ui_lvgl_request_flip(void)

@@ -306,7 +306,7 @@ static void flush_tx_sb_now(uint8_t *chunk)
     for (;;) {
         size_t n = xStreamBufferReceive(s_tx_sb, chunk, WL_MAX_PAYLOAD_LEN, 0);
         if (n == 0U) break;
-        (void)wl_cdc_send_data(chunk, (uint16_t)n, 1000);
+        (void)wl_cdc_send_data(chunk, (uint16_t)n, 3000);
         app_state_add_serial_bytes((uint32_t)n, 0);
     }
 }
@@ -351,7 +351,7 @@ static void cdc_tx_task(void *arg)
          * On idle timeout, flush any un-ACKed sliding-window tail promptly. */
         size_t got = xStreamBufferReceive(s_tx_sb, chunk, sizeof(chunk), pdMS_TO_TICKS(10));
         if (got == 0U) {
-            (void)wl_cdc_flush(80);
+            (void)wl_cdc_flush(300);
             continue;
         }
         /* Flush short SLIP frames (tail byte 0xC0) with 0 ms wait to cut esptool RTT */
@@ -368,7 +368,7 @@ static void cdc_tx_task(void *arg)
                 got += more;
             }
         }
-        (void)wl_cdc_send_data(chunk, (uint16_t)got, 1000);
+        (void)wl_cdc_send_data(chunk, (uint16_t)got, 3000);
         app_state_add_serial_bytes((uint32_t)got, 0);
     }
 }

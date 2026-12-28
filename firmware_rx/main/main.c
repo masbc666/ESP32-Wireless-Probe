@@ -151,7 +151,7 @@ void app_main(void)
     usb_host_bridge_set_enabled(false);
 
     /* Pin DAP/JTAG bit-bang engine exclusively to Core 1 for deterministic timing */
-    xTaskCreatePinnedToCore(dap_rx_task, "dap_rx", 8192, NULL, 10, NULL, 1);
+    xTaskCreatePinnedToCore(dap_rx_task, "dap_rx", 8192, NULL, 18, NULL, 1);
     xTaskCreatePinnedToCore(heartbeat_task, "rx_hb", 3072, NULL, 3, &s_hb_task, 0);
     xTaskCreatePinnedToCore(console_cmd_task, "rx_cmd", 3072, NULL, 2, NULL, 0);
 

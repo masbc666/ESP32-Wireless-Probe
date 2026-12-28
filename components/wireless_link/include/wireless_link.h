@@ -67,6 +67,14 @@ esp_err_t wl_sys_send_target_status(const probe_usb_target_info_t *info);
 esp_err_t wl_sys_send_credit_update(uint8_t credits);
 
 /* ---- CH_DAP ---- */
+void wl_dap_set_rx_notify_task(TaskHandle_t task);
+esp_err_t wl_dap_send_request(const uint8_t *req, uint16_t req_len,
+                              uint8_t gen, uint8_t *seq_out);
+esp_err_t wl_dap_resend_request(const uint8_t *req, uint16_t req_len,
+                                uint8_t seq, uint8_t gen);
+esp_err_t wl_dap_recv_response(uint8_t *resp, uint16_t *resp_len,
+                               uint8_t *seq_out, uint8_t *gen_out,
+                               TickType_t timeout);
 esp_err_t wl_dap_exchange(const uint8_t *req, uint16_t req_len,
                           uint8_t *resp, uint16_t *resp_len,
                           uint8_t gen, uint32_t timeout_ms);

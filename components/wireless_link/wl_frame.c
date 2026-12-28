@@ -100,6 +100,7 @@ esp_err_t wl_frame_decode(const uint8_t *buf, int len, wl_frame_t *out)
     out->seq = buf[5];
     out->gen = buf[6];
     out->payload_len = payload_len;
+    out->crc = actual;
     out->payload = &buf[WL_HDR_LEN];
     return ESP_OK;
 }

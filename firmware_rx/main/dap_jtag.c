@@ -142,45 +142,90 @@ IRAM_ATTR void dap_jtag_sequence(uint8_t info, const uint8_t *tdi, uint8_t *tdo)
     }
 
     if (capture && tdo) {
-        while (count > 0U) {
-            const uint32_t n = (count > 8U) ? 8U : count;
-            uint32_t out_byte = *tdi++;
-            uint32_t in_byte = 0;
-            for (uint32_t i = 0; i < n; i++) {
-                if (out_byte & 1U) {
-                    GPIO.out1_w1ts.val = DAP_MASK_TDI;
-                    GPIO.out1_w1tc.val = DAP_MASK_TCK;
-                } else {
-                    GPIO.out1_w1tc.val = (DAP_MASK_TDI | DAP_MASK_TCK);
+        if (g_dap_fast_clock) {
+            while (count > 0U) {
+                const uint32_t n = (count > 8U) ? 8U : count;
+                uint32_t out_byte = *tdi++;
+                uint32_t in_byte = 0;
+                for (uint32_t i = 0; i < n; i++) {
+                    if (out_byte & 1U) {
+                        GPIO.out1_w1ts.val = DAP_MASK_TDI;
+                        GPIO.out1_w1tc.val = DAP_MASK_TCK;
+                    } else {
+                        GPIO.out1_w1tc.val = (DAP_MASK_TDI | DAP_MASK_TCK);
+                    }
+                    __asm__ __volatile__("nop; nop; nop; nop;");
+                    if (GPIO.in1.val & DAP_MASK_TDO) {
+                        in_byte |= (1U << i);
+                    }
+                    GPIO.out1_w1ts.val = DAP_MASK_TCK;
+                    __asm__ __volatile__("nop; nop; nop; nop;");
+                    out_byte >>= 1;
                 }
-                dap_delay_half_period();
-                if (GPIO.in1.val & DAP_MASK_TDO) {
-                    in_byte |= (1U << i);
-                }
-                GPIO.out1_w1ts.val = DAP_MASK_TCK;
-                dap_delay_half_period();
-                out_byte >>= 1;
+                *tdo++ = (uint8_t)in_byte;
+                count -= n;
             }
-            *tdo++ = (uint8_t)in_byte;
-            count -= n;
+        } else {
+            while (count > 0U) {
+                const uint32_t n = (count > 8U) ? 8U : count;
+                uint32_t out_byte = *tdi++;
+                uint32_t in_byte = 0;
+                for (uint32_t i = 0; i < n; i++) {
+                    if (out_byte & 1U) {
+                        GPIO.out1_w1ts.val = DAP_MASK_TDI;
+                        GPIO.out1_w1tc.val = DAP_MASK_TCK;
+                    } else {
+                        GPIO.out1_w1tc.val = (DAP_MASK_TDI | DAP_MASK_TCK);
+                    }
+                    dap_delay_half_period();
+                    if (GPIO.in1.val & DAP_MASK_TDO) {
+                        in_byte |= (1U << i);
+                    }
+                    GPIO.out1_w1ts.val = DAP_MASK_TCK;
+                    dap_delay_half_period();
+                    out_byte >>= 1;
+                }
+                *tdo++ = (uint8_t)in_byte;
+                count -= n;
+            }
         }
     } else {
-        while (count > 0U) {
-            const uint32_t n = (count > 8U) ? 8U : count;
-            uint32_t out_byte = *tdi++;
-            for (uint32_t i = 0; i < n; i++) {
-                if (out_byte & 1U) {
-                    GPIO.out1_w1ts.val = DAP_MASK_TDI;
-                    GPIO.out1_w1tc.val = DAP_MASK_TCK;
-                } else {
-                    GPIO.out1_w1tc.val = (DAP_MASK_TDI | DAP_MASK_TCK);
+        if (g_dap_fast_clock) {
+            while (count > 0U) {
+                const uint32_t n = (count > 8U) ? 8U : count;
+                uint32_t out_byte = *tdi++;
+                for (uint32_t i = 0; i < n; i++) {
+                    if (out_byte & 1U) {
+                        GPIO.out1_w1ts.val = DAP_MASK_TDI;
+                        GPIO.out1_w1tc.val = DAP_MASK_TCK;
+                    } else {
+                        GPIO.out1_w1tc.val = (DAP_MASK_TDI | DAP_MASK_TCK);
+                    }
+                    __asm__ __volatile__("nop; nop; nop; nop;");
+                    GPIO.out1_w1ts.val = DAP_MASK_TCK;
+                    __asm__ __volatile__("nop; nop; nop; nop;");
+                    out_byte >>= 1;
                 }
-                dap_delay_half_period();
-                GPIO.out1_w1ts.val = DAP_MASK_TCK;
-                dap_delay_half_period();
-                out_byte >>= 1;
+                count -= n;
             }
-            count -= n;
+        } else {
+            while (count > 0U) {
+                const uint32_t n = (count > 8U) ? 8U : count;
+                uint32_t out_byte = *tdi++;
+                for (uint32_t i = 0; i < n; i++) {
+                    if (out_byte & 1U) {
+                        GPIO.out1_w1ts.val = DAP_MASK_TDI;
+                        GPIO.out1_w1tc.val = DAP_MASK_TCK;
+                    } else {
+                        GPIO.out1_w1tc.val = (DAP_MASK_TDI | DAP_MASK_TCK);
+                    }
+                    dap_delay_half_period();
+                    GPIO.out1_w1ts.val = DAP_MASK_TCK;
+                    dap_delay_half_period();
+                    out_byte >>= 1;
+                }
+                count -= n;
+            }
         }
     }
 }

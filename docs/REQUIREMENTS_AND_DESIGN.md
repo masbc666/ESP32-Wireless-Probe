@@ -367,7 +367,37 @@ esp32wirelessprobe/
 
 > **瓶颈分析**：`1 MHz / 2 MHz / 4 MHz` 总耗时几乎恒定在 `~12.2–12.6 s` 且 `tx_ok=2613`（对比 SWD 的 **`319` 帧 / `2.42 s`**），说明 **OpenOCD JTAG 路径 95% 耗时受限于无线往返次数（`2613` 次小包 RPC）而非 GPIO bit-bang 速率**。后续若要大幅提速 JTAG，核心方向是提高 `DAP_PACKET_COUNT` 或在协议层合并多包 `ExecuteCommands` / 批量管线并发，而非继续压榨 TCK 翻转周期。
 
-### 7.13 待人工实机复测项
+### 7.13 CDC 满载干扰退避、`MCS7-72M` 与真 `W=4` 流水线 `CH_DAP`（`main`，2026-12-28）
+
+#### A. 改动摘要
+1. **CDC 满载干扰自适应退避**：
+   - `components/wireless_link/wireless_link.c`：速率表升级至 **5 档**（新增 `MCS7-SGI 72.2M` 为默认最高档：`1M-11b ↔ 6M-11g ↔ MCS2-19.5M ↔ MCS5-52M ↔ MCS7-72M`）；新增 `cdc_current_rto_ticks()`（随速率档位 `60/85/110/140 ms` 起步 + 每重试 `+40 ms`，上限 `380 ms`）与 `cdc_effective_win()`（重度拥塞/降档时自动从 `W=4` 收敛至 `2 → 1` 退回 stop-and-wait，避免 Go-Back-N 重传风暴）；`WL_CDC_RETRY_MAX` 提至 `24`，`wl_cdc_send_ctrl()` 同步改用自适应 RTO。
+   - `firmware_tx/main/usb_cdc_mode.c` 与 `firmware_rx/main/usb_host_bridge.c`：发送超时放宽至 `3000 ms`，空闲冲刷放宽至 `300 ms`。
+2. **`CH_DAP` 零拷贝与真 `W=4` 并发流水线**：
+   - `wl_proto.h` / `wl_frame.c`：`wl_frame_t` 缓存已校验 CRC32，消除 `handle_rx_dap()` 内重复 CRC 计算（3× → 1×）。
+   - `dap_defs.h`：`DAP_PACKET_QUEUE_COUNT` `4 → 8`。
+   - `wireless_link.h/.c`：RX DAP 改为 8 槽静态池 + 1B 索引队列（零 1.4 KB 拷贝），去重守卫/响应缓存扩为 **4 槽环形历史**，TX 新增 `wl_dap_send_request()` / `wl_dap_resend_request()` / `wl_dap_recv_response()` 及 `wl_dap_set_rx_notify_task()` 即刻唤醒。
+   - `usb_dap_mode.c`：USB OUT/IN 改为 8 槽静态环缓（消除 ISR 1 KB `xQueueSendFromISR` 拷贝），新增 `s_rx_acc_needed` 跳过未收齐包头的重复解析，`dap_tx_task` 提优先级至 `18` 并实现 **4 槽 `s_inflight[]` 并发调度**（本地命令与 `Disconnect` 自动 Barrier，其余请求边收 USB OUT 边发无线）。
+   - `firmware_rx/main/dap_jtag.c`：`dap_jtag_sequence()` 外提 `g_dap_fast_clock` 消除位循环分支；`firmware_rx/main/main.c` 将 `dap_rx_task` 提优先级至 `18`。
+
+#### B. CDC 无线回环实测对比（`tools/test_usb_cdc_flow.py`，全部 `PASS`、`retry=0 fail=0 crc=0 dup=0`）
+
+| 测试项 | `v3.1` (`1M-11b`, `1024B`) | `v3.3` (`MCS7-72M`, `W=4`, 零拷贝) | 提升 |
+| :--- | :---: | :---: | :---: |
+| **`1B` ping-pong RTT** | `0.018 s` (`0.05 KiB/s`) | **`0.003 s` (`0.30 KiB/s`)** | **6.0×** |
+| **`ASCII (43B)` RTT** | `0.025 s` (`1.68 KiB/s`) | **`0.005 s` (`9.23 KiB/s`)** | **5.5×** |
+| **`Binary 256B` RTT** | `0.030 s` (`8.39 KiB/s`) | **`0.004 s` (`68.48 KiB/s`)** | **8.2×** |
+| **`64B ZLP` RTT** | `0.016 s` (`3.84 KiB/s`) | **`0.004 s` (`17.07 KiB/s`)** | **4.4×** |
+| **`1024B` chunk RTT** | `0.030 s` (`33.89 KiB/s`) | **`0.007 s` (`144.02 KiB/s`)** | **4.2×** |
+| **`16 KiB` 连续流 RTT** | `0.411 s` (`38.97 KiB/s`) | **`0.044 s` (`365.86 KiB/s` ≈ `2.99 Mbit/s`)** | **9.4×** |
+
+#### C. OpenOCD `0.12.0` JTAG 实测与根因定位（`PKT=1024`, 哈希 `409bc69b26687ed1`, 零错）
+- `1000 kHz`：`wall=12.58 s`（`5672/546/5736 ms`, `tx_ok=2615`）
+- `2000 kHz`：`wall=13.13 s`（`5705/564/6157 ms`, `tx_ok=2617`）
+- `4000 kHz`：`wall=12.51 s`（`5715/543/5551 ms`, `tx_ok=2615`）
+- **根因结论**（`openocd -d4` 抓包确认）：OpenOCD `0.12.0` 的 `cmsis_dap_flush()` 在 JTAG 模式下 **完全同步阻塞**（每次最多发 `255` 条 `DAP_JTAG_Sequence` / `552 B`，必须等回复解码完才发下一包，根本不使用 `DAP_PACKET_COUNT` 并发队列），因此即使 TX/RX 端已具备 `W=4` 流水线与 `MCS7-72M`，主机侧仍严格串行发送 `2,615` 次小包 RPC（`~4.8 ms/包` 含 USB FS 帧与 OpenOCD 调度）。`DAP_PACKET_COUNT=8` 与 `W=4` 管线将主要惠及 **SWD** 与支持异步队列的调试工具。
+
+### 7.14 待人工实机复测项
 - 目标板直连原生 `ESP-USB (303A:1001)`（无桥接芯片）及 CH340/FTDI 开发板的 `esptool` 无线烧录复测。
 - RISC-V 目标（如 `ESP32-C6` / `ESP32-S31`）JTAG 联调。
 

@@ -54,6 +54,7 @@ typedef struct {
     uint8_t seq;
     uint8_t gen;
     uint16_t payload_len;
+    uint32_t crc;
     const uint8_t *payload;
 } wl_frame_t;
 

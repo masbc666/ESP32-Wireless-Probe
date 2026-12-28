@@ -13,7 +13,7 @@ extern "C" {
 
 #define DAP_PACKET_SIZE             1024U
 #define DAP_USB_EP_MPS              64U
-#define DAP_PACKET_QUEUE_COUNT      4U
+#define DAP_PACKET_QUEUE_COUNT      8U
 #define DAP_DEFAULT_SWJ_CLOCK_HZ    1000000U
 #define DAP_TIMESTAMP_CLOCK_HZ      1000000U
 

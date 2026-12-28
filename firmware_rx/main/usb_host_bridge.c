@@ -533,7 +533,7 @@ static void bridge_uplink_task(void *arg)
         size_t got = xStreamBufferReceive(s_uplink_sb, buf, sizeof(buf), pdMS_TO_TICKS(50));
         if (got == 0U || !s_enabled) {
             if (s_enabled) {
-                (void)wl_cdc_flush(80);
+                (void)wl_cdc_flush(300);
             }
             continue;
         }
@@ -548,7 +548,7 @@ static void bridge_uplink_task(void *arg)
                 got += more;
             }
         }
-        (void)wl_cdc_send_data(buf, (uint16_t)got, 500);
+        (void)wl_cdc_send_data(buf, (uint16_t)got, 3000);
     }
 }
 

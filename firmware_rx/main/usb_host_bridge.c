@@ -17,10 +17,10 @@
 
 static const char *TAG = "usb_bridge";
 
-#define BRIDGE_BUF_SIZE        8192U
-#define BRIDGE_CHUNK_SIZE      1024U
-#define CREDIT_UNIT            1024U
-#define USB_CDC_IO_BUF_SIZE    1024U
+#define BRIDGE_BUF_SIZE        16384U
+#define BRIDGE_CHUNK_SIZE      WL_MAX_PAYLOAD_LEN
+#define CREDIT_UNIT            1440U
+#define USB_CDC_IO_BUF_SIZE    1536U
 
 #define PRIO_CDC_GENERIC       1U
 #define PRIO_ESP_USB           2U
@@ -482,7 +482,7 @@ static void usb_lib_task(void *arg)
 static void bridge_downlink_task(void *arg)
 {
     (void)arg;
-    uint8_t buf[512];
+    static uint8_t buf[BRIDGE_CHUNK_SIZE];
     new_dev_evt_t dev_evt;
     ctrl_evt_t ctrl_evt;
     uint8_t last_credits = 255U;
@@ -531,14 +531,16 @@ static void bridge_uplink_task(void *arg)
         if (got == 0U || !s_enabled) {
             continue;
         }
-        /* Short coalescing window (2ms) to pack high-rate UART logs into larger frames */
-        while (got < sizeof(buf)) {
-            const size_t more = xStreamBufferReceive(s_uplink_sb, &buf[got],
-                                                     sizeof(buf) - got, pdMS_TO_TICKS(2));
-            if (more == 0U) {
-                break;
+        /* Short coalescing window (1ms); flush short SLIP ACKs immediately (0ms) */
+        if (!(got <= 64U && buf[got - 1U] == 0xC0U)) {
+            while (got < sizeof(buf)) {
+                const size_t more = xStreamBufferReceive(s_uplink_sb, &buf[got],
+                                                         sizeof(buf) - got, 1);
+                if (more == 0U) {
+                    break;
+                }
+                got += more;
             }
-            got += more;
         }
         (void)wl_cdc_send_data(buf, (uint16_t)got, 500);
     }

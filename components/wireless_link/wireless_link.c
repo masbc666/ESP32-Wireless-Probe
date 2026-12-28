@@ -19,12 +19,31 @@
 static const char *TAG = "wl";
 
 #define WL_ONLINE_TIMEOUT_US      3500000LL
-#define WL_DAP_ACK_TIMEOUT_MS     120U
+#define WL_DAP_ACK_TIMEOUT_MS     80U
 #define WL_DAP_RETRY_MAX          12U
-#define WL_CDC_ACK_TIMEOUT_MS     80U
+#define WL_CDC_ACK_TIMEOUT_MS     60U
 #define WL_CDC_RETRY_MAX          16U
 #define WL_SYS_ACK_TIMEOUT_MS     120U
 #define WL_SYS_RETRY_MAX          8U
+
+#define WL_RATE_TIER_DEFAULT      3U
+#define WL_RATE_TIER_COUNT        4U
+#define WL_RATE_DOWN_RETRIES      3U
+#define WL_RATE_UP_OK_COUNT       32U
+#define WL_RATE_UP_RSSI_MIN       (-68)
+
+typedef struct {
+    wifi_phy_mode_t phymode;
+    wifi_phy_rate_t rate;
+    const char *name;
+} wl_rate_entry_t;
+
+static const wl_rate_entry_t s_rate_table[WL_RATE_TIER_COUNT] = {
+    { WIFI_PHY_MODE_11B,  WIFI_PHY_RATE_1M_L,     "1M-11b"     },
+    { WIFI_PHY_MODE_11G,  WIFI_PHY_RATE_6M,       "6M-11g"     },
+    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS2_LGI, "MCS2-19.5M" },
+    { WIFI_PHY_MODE_HT20, WIFI_PHY_RATE_MCS5_LGI, "MCS5-52M"   },
+};
 
 #define WL_DAP_QUEUE_DEPTH        3U
 #define WL_ACK_QUEUE_DEPTH        8U
@@ -52,6 +71,9 @@ static uint8_t s_peer_mac[ESP_NOW_ETH_ALEN];
 static volatile int8_t s_last_rssi = -127;
 static volatile int64_t s_last_rx_us;
 static volatile uint8_t s_peer_cdc_credits = 8U;
+static volatile uint8_t s_rate_tier = WL_RATE_TIER_DEFAULT;
+static uint16_t s_consec_retry;
+static uint16_t s_consec_ok;
 static wl_stats_t s_stats;
 static bool (*s_abort_poll)(void);
 
@@ -133,6 +155,49 @@ static void send_ack_nonblock(uint8_t code, uint8_t acked_ch, uint8_t seq, uint8
     if (wl_frame_encode(WL_CH_ACK, 0U, seq, gen, (const uint8_t *)&ap, sizeof(ap),
                         frame, sizeof(frame), &flen) == ESP_OK) {
         (void)esp_now_send(s_peer_mac, frame, flen);
+    }
+}
+
+static void apply_peer_rate(uint8_t tier)
+{
+    if (tier >= WL_RATE_TIER_COUNT) {
+        tier = WL_RATE_TIER_COUNT - 1U;
+    }
+    esp_now_rate_config_t rcfg = {
+        .phymode = s_rate_table[tier].phymode,
+        .rate = s_rate_table[tier].rate,
+        .ersu = false,
+        .dcm = false,
+    };
+    const esp_err_t err = esp_now_set_peer_rate_config(s_peer_mac, &rcfg);
+    if (err == ESP_OK) {
+        s_rate_tier = tier;
+        ESP_LOGI(TAG, "ESP-NOW PHY rate -> tier %u (%s)", (unsigned)tier, s_rate_table[tier].name);
+    } else {
+        ESP_LOGW(TAG, "esp_now_set_peer_rate_config(tier=%u %s) failed: %s",
+                 (unsigned)tier, s_rate_table[tier].name, esp_err_to_name(err));
+    }
+}
+
+static void wl_rate_on_ok(void)
+{
+    s_consec_retry = 0U;
+    if (s_rate_tier + 1U < WL_RATE_TIER_COUNT && s_last_rssi > WL_RATE_UP_RSSI_MIN) {
+        if (++s_consec_ok >= WL_RATE_UP_OK_COUNT) {
+            s_consec_ok = 0U;
+            apply_peer_rate((uint8_t)(s_rate_tier + 1U));
+        }
+    } else {
+        s_consec_ok = 0U;
+    }
+}
+
+static void wl_rate_on_retry(void)
+{
+    s_consec_ok = 0U;
+    if (s_rate_tier > 0U && ++s_consec_retry >= WL_RATE_DOWN_RETRIES) {
+        s_consec_retry = 0U;
+        apply_peer_rate((uint8_t)(s_rate_tier - 1U));
     }
 }
 
@@ -489,6 +554,11 @@ esp_err_t wl_init(wl_role_t role, const wl_callbacks_t *cbs)
     ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "wifi mode failed");
     ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "wifi start failed");
     ESP_RETURN_ON_ERROR(esp_wifi_set_ps(WIFI_PS_NONE), TAG, "wifi ps none failed");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_protocol(WIFI_IF_STA,
+                                              WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N),
+                        TAG, "wifi set protocol failed");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW20),
+                        TAG, "wifi set bandwidth failed");
     ESP_RETURN_ON_ERROR(esp_wifi_set_channel(CONFIG_WL_ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE),
                         TAG, "wifi channel failed");
 
@@ -501,14 +571,16 @@ esp_err_t wl_init(wl_role_t role, const wl_callbacks_t *cbs)
     peer.ifidx = WIFI_IF_STA;
     peer.encrypt = false;
     ESP_RETURN_ON_ERROR(esp_now_add_peer(&peer), TAG, "add peer failed");
+    apply_peer_rate(WL_RATE_TIER_DEFAULT);
 
     ESP_RETURN_ON_ERROR(esp_now_register_recv_cb(espnow_recv_cb), TAG, "recv cb failed");
     ESP_RETURN_ON_ERROR(esp_now_register_send_cb(espnow_send_cb), TAG, "send cb failed");
 
     uint32_t ver = 0;
     (void)esp_now_get_version(&ver);
-    ESP_LOGI(TAG, "ESP-NOW v%" PRIu32 " ready role=%s ch=%d local=%02X:%02X:%02X:%02X:%02X:%02X peer=%02X:%02X:%02X:%02X:%02X:%02X",
+    ESP_LOGI(TAG, "ESP-NOW v%" PRIu32 " ready role=%s ch=%d rate=%s mtu=%u local=%02X:%02X:%02X:%02X:%02X:%02X peer=%02X:%02X:%02X:%02X:%02X:%02X",
              ver, (role == WL_ROLE_TRANSMITTER) ? "TX" : "RX", CONFIG_WL_ESPNOW_CHANNEL,
+             s_rate_table[s_rate_tier].name, (unsigned)WL_MAX_PAYLOAD_LEN,
              s_local_mac[0], s_local_mac[1], s_local_mac[2], s_local_mac[3], s_local_mac[4], s_local_mac[5],
              s_peer_mac[0], s_peer_mac[1], s_peer_mac[2], s_peer_mac[3], s_peer_mac[4], s_peer_mac[5]);
 
@@ -527,6 +599,11 @@ bool wl_is_peer_online(void)
 int8_t wl_get_last_rssi(void)
 {
     return s_last_rssi;
+}
+
+uint8_t wl_get_rate_tier(void)
+{
+    return s_rate_tier;
 }
 
 void wl_get_stats(wl_stats_t *out)
@@ -663,10 +740,12 @@ static esp_err_t dap_send_reliable(const uint8_t *payload, uint16_t len,
         if (ret == ESP_OK) {
             ret = wait_ack(WL_CH_DAP, seq, gen, WL_DAP_ACK_TIMEOUT_MS, NULL);
             if (ret == ESP_OK) {
+                wl_rate_on_ok();
                 return ESP_OK;
             }
             if (ret == ESP_ERR_INVALID_CRC) {
                 s_stats.tx_retry++;
+                wl_rate_on_retry();
                 continue; /* Immediate retry on CRC error */
             }
             if (ret == ESP_ERR_INVALID_VERSION || ret == ESP_ERR_INVALID_RESPONSE) {
@@ -675,12 +754,13 @@ static esp_err_t dap_send_reliable(const uint8_t *payload, uint16_t len,
             }
             if (ret == ESP_ERR_NO_MEM) {
                 s_stats.tx_retry++;
-                vTaskDelay(pdMS_TO_TICKS(30));
+                vTaskDelay(pdMS_TO_TICKS(20));
                 continue;
             }
         }
         s_stats.tx_retry++;
-        vTaskDelay(pdMS_TO_TICKS(15));
+        wl_rate_on_retry();
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 
     s_stats.tx_fail++;
@@ -864,19 +944,22 @@ esp_err_t wl_cdc_send_data(const uint8_t *data, uint16_t len, uint32_t timeout_m
                 uint8_t credits = 0;
                 const esp_err_t aw = wait_ack(WL_CH_CDC_DATA, seq, 0U, WL_CDC_ACK_TIMEOUT_MS, &credits);
                 if (aw == ESP_OK) {
+                    wl_rate_on_ok();
                     ret = ESP_OK;
                     break;
                 }
                 if (aw == ESP_ERR_INVALID_CRC) {
                     s_stats.tx_retry++;
+                    wl_rate_on_retry();
                     continue;
                 }
             }
             s_stats.tx_retry++;
+            wl_rate_on_retry();
             if ((int32_t)(xTaskGetTickCount() - deadline) >= 0) {
                 break;
             }
-            vTaskDelay(pdMS_TO_TICKS(10));
+            vTaskDelay(pdMS_TO_TICKS(5));
         }
     }
 
@@ -913,24 +996,27 @@ esp_err_t wl_cdc_send_ctrl(uint8_t cmd, const void *payload, uint16_t len, uint3
             if (send_espnow_task_retry(s_cdc_tx_frame, flen) == ESP_OK) {
                 const esp_err_t aw = wait_ack(WL_CH_CDC_CTRL, seq, 0U, WL_CDC_ACK_TIMEOUT_MS, NULL);
                 if (aw == ESP_OK) {
+                    wl_rate_on_ok();
                     ret = ESP_OK;
                     break;
                 }
                 if (aw == ESP_ERR_NO_MEM) {
                     s_stats.tx_retry++;
-                    vTaskDelay(pdMS_TO_TICKS(15));
+                    vTaskDelay(pdMS_TO_TICKS(10));
                     continue;
                 }
                 if (aw == ESP_ERR_INVALID_CRC) {
                     s_stats.tx_retry++;
+                    wl_rate_on_retry();
                     continue;
                 }
             }
             s_stats.tx_retry++;
+            wl_rate_on_retry();
             if ((int32_t)(xTaskGetTickCount() - deadline) >= 0) {
                 break;
             }
-            vTaskDelay(pdMS_TO_TICKS(15));
+            vTaskDelay(pdMS_TO_TICKS(10));
         }
     }
 

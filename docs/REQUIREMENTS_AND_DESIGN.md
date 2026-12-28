@@ -258,7 +258,28 @@ esp32wirelessprobe/
   - TX (`COM6`)：`tx +10,126,529 B`、`rx +17,202 B`、`rssi=-26→-27 dBm`
 - **启动验证**：硬复位后通过无线 `COM8`（`115200`）完整收到 Linux 启动日志至 **`esp32-s31-64mb login:`**（含 `radio` XIP、`wifi` + `bluetooth hci0`、`dma2d/jpeg/ppa/cam` 模块加载及 `udhcpc`）。
 
-### 7.9 待人工实机复测项
+### 7.9 Phase 1 无线提速优化与实测对比（分支 `feat/speedup`，2026-12-28）
+基于检查点标签 `v3.1-checkpoint-verified` 开出 `feat/speedup`，完成 Phase 1 改造：
+- **ESP-NOW 高速 PHY + 自适应滞回**：`esp_wifi_set_protocol(11B|11G|11N)` + `WIFI_BW20` + `esp_now_set_peer_rate_config()` 默认 **`HT20 MCS5-52M`**（4 档 `1M-11b ↔ 6M-11g ↔ MCS2-19.5M ↔ MCS5-52M`，连续 3 次重试降档、连续 32 次成功且 `RSSI > -68 dBm` 升档）。
+- **MTU 与缓冲扩容**：`WL_MAX_PAYLOAD_LEN` `1024 → 1440 B`（`1440 + 13 = 1453 ≤ 1470`），双端 `StreamBuffer` `8K → 16K`，`s_in_buf` / `bridge_downlink_task` `buf` → `1440 B`（`static` 防栈溢出），收紧 ACK 超时（`DAP 80 ms` / `CDC 60 ms`）。
+- **动态 SLIP 合包**：TX/RX 合包等待缩至 `1 tick (1 ms)`，遇 `≤64 B` 且尾字节为 `0xC0`（SLIP 结束）时 **0 ms 立即冲刷**。
+
+**同口径实测对比（全部零重传、零失败、零 CRC 错误、零重复）：**
+
+| 测试项 | 基准 `v3.1` (`1M-11b`, `1024B`) | Phase 1 (`MCS5-52M`, `1440B`) | 提升 |
+| :--- | :--- | :--- | :---: |
+| **S31 `read-flash 256 KiB` @ `460800`** | — | `6.9 s` (`306.1 kbit/s`) | — |
+| **S31 `read-flash 256 KiB` @ `921600`** | — | `4.0 s` (`526.1 kbit/s`) | — |
+| **S31 `read-flash 256 KiB` @ `1500000`** | — | **`2.9 s` (`725.1 kbit/s`)** | — |
+| **S31 `radio.bin` (1.56 MB) 写 @ `460800`** | `55.6 s` (`225.4 kbit/s`) | **`25.7 s` (`487.4 kbit/s`)** | **2.16×** |
+| **S31 `radio.bin` (1.56 MB) 写 @ `921600`** | — | **`17.1 s` (`732.7 kbit/s`)** | **3.25×** |
+| **S31 `radio.bin` (1.56 MB) 写 @ `1500000`** | — | **`15.2 s` (`826.1 kbit/s`)** | **3.66×** |
+| **STM32G474 `4 MHz SWD` 整段墙钟** | `8.74 s` | **`6.35 s`** | **+27.3%** |
+| **SWD `load/verify/dump 64 KiB`** | `1881 / 598 / 2539 ms` | **`1838 / 553 / 2384 ms`** | 哈希一致 |
+
+*(注：SWD 期间因 `tx` 当前 NVS 保存为 `pkt=256` 且仍受双 ACK 与 CPU bit-bang SWCLK 限制，后续 Phase 2 可进一步优化 `DAP` 流水线、消除双 ACK 与启用 `dedic_gpio`。)*
+
+### 7.10 待人工实机复测项
 - 目标板直连原生 `ESP-USB (303A:1001)`（无桥接芯片）及 CH340/FTDI 开发板的 `esptool` 无线烧录复测。
 - 目标板 JTAG 接口（`IO38..42`）连接实测。
 

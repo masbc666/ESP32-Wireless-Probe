@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define WL_MAX_PAYLOAD_LEN 1024U
+#define WL_MAX_PAYLOAD_LEN 1440U
 
 typedef enum {
     WL_ROLE_TRANSMITTER = 0,
@@ -56,6 +56,7 @@ esp_err_t wl_init(wl_role_t role, const wl_callbacks_t *cbs);
 
 bool wl_is_peer_online(void);
 int8_t wl_get_last_rssi(void);
+uint8_t wl_get_rate_tier(void);
 void wl_get_stats(wl_stats_t *out);
 void wl_get_local_mac(uint8_t mac_out[6]);
 

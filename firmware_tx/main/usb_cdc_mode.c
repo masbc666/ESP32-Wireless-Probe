@@ -25,9 +25,9 @@ static const char *TAG = "usb_cdc";
 #define USBD_CDC_PID           0x8301U
 #define USBD_CDC_CONFIG_SIZE   (9 + CDC_ACM_DESCRIPTOR_LEN)
 
-#define CDC_SB_SIZE            8192U
-#define CDC_OUT_PAUSE_THRESH   1024U
-#define CDC_CREDIT_UNIT        1024U
+#define CDC_SB_SIZE            16384U
+#define CDC_OUT_PAUSE_THRESH   2048U
+#define CDC_CREDIT_UNIT        1440U
 
 typedef enum {
     CDC_CTRL_EVT_LINE_CODING = 1,
@@ -86,7 +86,7 @@ static struct usbd_interface s_intf0;
 static struct usbd_interface s_intf1;
 
 static USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint8_t s_out_buf[CDC_MAX_MPS];
-static USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint8_t s_in_buf[512];
+static USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint8_t s_in_buf[WL_MAX_PAYLOAD_LEN];
 
 static volatile bool s_configured;
 static volatile bool s_out_paused;
@@ -346,21 +346,24 @@ static void cdc_tx_task(void *arg)
             portEXIT_CRITICAL_SAFE(&s_cdc_mux);
         }
 
-        /* 3. Coalesce outgoing PC bytes into up to 1024B wireless chunks */
+        /* 3. Coalesce outgoing PC bytes into up to WL_MAX_PAYLOAD_LEN (1440B) chunks */
         size_t got = xStreamBufferReceive(s_tx_sb, chunk, sizeof(chunk), pdMS_TO_TICKS(10));
         if (got == 0U) {
             continue;
         }
-        while (got < sizeof(chunk)) {
-            if (uxQueueMessagesWaiting(s_ctrl_q) > 0U) {
-                break; /* Stop coalescing so baud/DTR/RTS barrier executes immediately */
+        /* Flush short SLIP frames immediately (0ms coalesce) to cut esptool RTT */
+        if (!(got <= 64U && chunk[got - 1U] == 0xC0U)) {
+            while (got < sizeof(chunk)) {
+                if (uxQueueMessagesWaiting(s_ctrl_q) > 0U) {
+                    break; /* Stop coalescing so baud/DTR/RTS barrier executes immediately */
+                }
+                const size_t more = xStreamBufferReceive(s_tx_sb, &chunk[got],
+                                                         sizeof(chunk) - got, 1);
+                if (more == 0U) {
+                    break;
+                }
+                got += more;
             }
-            const size_t more = xStreamBufferReceive(s_tx_sb, &chunk[got],
-                                                     sizeof(chunk) - got, pdMS_TO_TICKS(2));
-            if (more == 0U) {
-                break;
-            }
-            got += more;
         }
         (void)wl_cdc_send_data(chunk, (uint16_t)got, 1000);
         app_state_add_serial_bytes((uint32_t)got, 0);

@@ -134,7 +134,8 @@ def main():
 
         print("=== 3. DTR / RTS Atomic State Test (RTS before DTR per Windows usbser.sys) ===")
         rx_log.clear()
-        seq = [(False, False), (False, True), (True, False), (True, True), (False, False)]
+        # Port opened with (0, 0), so deduped firmware emits the 4 state transitions below
+        seq = [(False, True), (True, False), (True, True), (False, False)]
         for dtr, rts in seq:
             # Windows usbser.sys latches RTS and flushes SET_CONTROL_LINE_STATE on DTR update
             cdc.rts = rts
@@ -148,7 +149,7 @@ def main():
             if m:
                 ls_events.append((int(m.group(1)), int(m.group(2))))
         print(f"  Observed RX LINE_STATE events: {ls_events}")
-        expected = [(0, 0), (0, 1), (1, 0), (1, 1), (0, 0)]
+        expected = [(0, 1), (1, 0), (1, 1), (0, 0)]
         dtr_rts_ok = (ls_events == expected)
         print(f"  [{'PASS' if dtr_rts_ok else 'FAIL'}] Exact atomic DTR/RTS sequence matched: {expected}")
         all_ok &= dtr_rts_ok

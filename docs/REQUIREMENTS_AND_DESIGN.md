@@ -152,6 +152,8 @@ esp32wirelessprobe/
 - **FreeRTOS 100 Hz tick 截断导致忙等与 TWDT**：默认 `CONFIG_FREERTOS_HZ=100`（10 ms tick）会把 `pdMS_TO_TICKS(5)` 截断为 `0`，导致 `dap_tx` 与 `lvgl` 任务 100% 忙转触发任务看门狗。已在双端 `sdkconfig.defaults` 设置 `CONFIG_FREERTOS_HZ=1000`，并为等待调用增加最小 1-tick 保护；发射机启用 5s TWDT（仅监控 CPU0 空闲任务，CPU1 由 `lvgl` 任务主动喂狗）。
 - **CherryUSB DTR/RTS 原子性与 Windows `usbser.sys` 行为**：`usbd_cdc_acm_set_dtr()` 仅记录 `s_dtr`，`usbd_cdc_acm_set_rts()` 记录 `s_rts` 并投递单条原子 `CDC_CTRL_EVT_LINE_STATE`，避免拆成两次无线控制帧；临界区改用 `portENTER_CRITICAL_SAFE()`。实测确认 Windows `usbser.sys` 会缓存单独的 `RTS` 更新并在写入 `DTR` 时统一发出 `SET_CONTROL_LINE_STATE`，因此测试脚本与 `esptool` 一致采用“先 `RTS` 后 `DTR`”。
 - **模式切换 `DAP -> USB_ISP -> DAP` 后 `CMD_CONNECT` 超时**：`dap_protocol_disable_port()` 在切到 `USB_ISP` 时置 `s_transfer_abort = true`，切回 `DAP/JTAG` 或执行 `cmd_connect()` 时未清除，导致 `wl_dap_send_response()` → `dap_send_reliable()` 误判中止而直接返回 `ESP_ERR_INVALID_STATE`。已新增 `dap_protocol_clear_abort()` 并在切回 `PROBE_MODE_DAP` 及 `cmd_connect()` 各分支清零。
+- **CH334F Hub 多设备误选与热插拔竞态**：目标板集成 CH334F Hub + CH343P + ESP32-S3 USB-OTG（`0D28:0204` WinUSB `bInterfaceClass=0xFF`），旧版 `cdc_acm_host_open()` 误将非串口的 `0D28:0204` 先行打开。已在 `firmware_rx/main/usb_host_bridge.c` 中解析配置描述符过滤出真正 `USB_CLASS_COMM (0x02)` 与已知 VCP 芯片，按优先级（`CH34x/CP210x/FTDI/CH343` > `ESP-USB 303A:1001` > 通用 `CDC-ACM`）选口并支持高优先级抢占，增加 `s_open_gen` 代号与延迟关闭避免并发竞态，收发缓冲扩至 `1024B`。
+- **CDC 数据序号串用与 Windows `usbser.sys` 重复控制帧风暴**：`wl_cdc_send_data()` 此前误用 `s_cdc_ctrl_tx_seq`，已修复为独立的 `s_cdc_tx_seq`。此外 `esptool` 打开 Windows `COM8` 时会连发大量相同的 `SET_LINE_CODING (115200 8N1)` 与 `SET_CONTROL_LINE_STATE (0,0)`，导致 CH343P UART 出现 `0xE0`/重复字节毛刺；已在 TX ISR 与 RX 控制处理双端加入状态去重（并在 USB `RESET/CONFIGURED` 及设备重开时失效缓存）。
 
 ### 7.3 STM32G474 无线 SWD 端到端实测（OpenOCD 0.12.0）
 - **识别信息**：SWD DPIDR `0x2ba01477`、Cortex-M4 r0p1、Device IDCODE `0x20036469`（STM32G47/G48xx）、RDP Level 0、512 KiB Dual-Bank Flash。
@@ -183,8 +185,25 @@ esp32wirelessprobe/
   - RX 无线链路统计：`tx_ok=151 retry=0 fail=0 rx_ok=113 crc=0 dup=0`。
   - 切回 `DAP/JTAG`（`USB\VID_0D28&PID_0204\B43A45342290`）后**不复位 RX** 立即执行 OpenOCD `4000 kHz` 冒烟校验：`OCD_EXIT=0`，成功识别 `DPIDR 0x2ba01477`、`IDCODE 0x20036469`、`512 KiB dual-bank Flash`。
 
-### 7.5 待人工实机复测项
-- 实际手指点按新布局的大号 `FLIP`、`MODE`、`PKT` 按钮，确认触摸坐标校准与 180° 翻转手感。
-- 接收机 `USB2` 口插入真实目标 ESP32 开发板（原生 USB-Serial/JTAG 及 CH340/CH343/CP2102）进行 `esptool` 烧录与串口监控实测。
+### 7.5 复杂目标板（CH334F Hub + CH343 + ESP32-S3 USB-OTG）无线烧录实测（2026-12-28）
+- **目标板拓扑**：接收机 `USB2` 接入 CH334F Hub 开发板，Hub 下同时挂接 **CH343P (`1A86:55D3`)** 与 **ESP32-S3 USB-OTG（运行态 `0D28:0204` WinUSB；下载态 `303A:1001` USB-Serial/JTAG）**。
+- **枚举与优先级验证**：
+  - 自动忽略 `0D28:0204`（`Ignoring non-serial USB device`）并打开 `CH343 (1A86:55D3, intf=0, prio=3)`。
+  - 目标复位进入下载模式弹出 `ESP-USB (303A:1001, prio=2)` 时，保持 `CH343 (prio=3)` 不被抢占。
+- **`esptool v5.7.0` 无线全流程实测（`COM8` → ESP-NOW → `CH343` → ESP32-S3 `e0:72:a1:f1:c2:1c`, 16MB Flash / 8MB PSRAM）**：
+  - `chip-id`（`115200` 自动复位 + stub）：**PASS**（`exit=0`）
+  - `flash-id`（`460800` 波特率切换）：**PASS**（`Manufacturer: 46, Device: 4018, 16MB`）
+  - `read-flash 64 KiB` @ `460800`：`1.9 s`（**`282.7 kbit/s`**）→ **PASS**
+  - `read-flash 64 KiB` @ `921600`：`1.2 s`（**`443.6 kbit/s`**）→ **PASS**（与 `460800` SHA-256 一致：`75F2191A5F760FED3A72BB4B96AEBE086BF402A330BF42900B6B64239EC90E47`）
+  - `write-flash 64 KiB --no-compress`（空闲顶部 `0xFF0000`）@ `460800`：`3.5 s`（**`150.2 kbit/s`**，`Hash of data verified`）→ **PASS**
+  - `verify-flash 64 KiB`（`0xFF0000`）@ `921600`：`Verification successful (digest matched)` → **PASS**
+  - `erase-region 0xFF0000 0x10000`（恢复空白）：`0.1 s` → **PASS**
+  - 无线 UART0 实时启动日志（RTS 自动复位后 `115200` 读取）：完整无损收到 UTF-8 框线与 ESP-IDF 启动日志 → **PASS**
+- **双端统计（累计 >427 KiB 双向透传）**：
+  - RX (`COM5`)：`tx_ok=2230 retry=0 fail=0 rx_ok=2142 crc=0 dup=0`（零重传、零失败、零 CRC 错误、零重复）
+  - TX (`COM6`)：`mode=ISP link=1 rssi=-21 tgt=CH343(1A86:55D3) tx=164538 rx=263234`
+
+### 7.6 待人工实机复测项
+- 目标板直连原生 `ESP-USB (303A:1001)`（无 CH343）及 CH340/CP2102 开发板的 `esptool` 无线烧录复测。
 - 目标板 JTAG 接口（`IO38..42`）连接实测。
 

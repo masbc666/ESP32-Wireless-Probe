@@ -852,7 +852,7 @@ esp_err_t wl_cdc_send_data(const uint8_t *data, uint16_t len, uint32_t timeout_m
         vTaskDelay(pdMS_TO_TICKS(5));
     }
 
-    const uint8_t seq = ++s_cdc_ctrl_tx_seq;
+    const uint8_t seq = ++s_cdc_tx_seq;
     size_t flen = 0;
     esp_err_t ret = wl_frame_encode(WL_CH_CDC_DATA, WL_FLAG_REQ_ACK, seq, 0U,
                                     data, len, s_cdc_tx_frame, sizeof(s_cdc_tx_frame), &flen);

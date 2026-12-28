@@ -95,6 +95,10 @@ static volatile bool s_in_zlp;
 static volatile bool s_dtr;
 static volatile bool s_rts;
 static volatile uint32_t s_baud = 115200U;
+static probe_line_coding_t s_queued_lc;
+static volatile bool s_queued_lc_valid;
+static probe_line_state_t s_queued_ls;
+static volatile bool s_queued_ls_valid;
 static struct cdc_line_coding s_cur_lc = {
     .dwDTERate = 115200U,
     .bCharFormat = 0U,
@@ -141,14 +145,28 @@ void usbd_cdc_acm_set_line_coding(uint8_t busid, uint8_t intf, struct cdc_line_c
     if (!lc || !s_ctrl_q) return;
     s_cur_lc = *lc;
     s_baud = lc->dwDTERate;
+    const probe_line_coding_t next_lc = {
+        .baud_rate = lc->dwDTERate,
+        .stop_bits = lc->bCharFormat,
+        .parity = lc->bParityType,
+        .data_bits = lc->bDataBits,
+    };
+    portENTER_CRITICAL_SAFE(&s_cdc_mux);
+    if (s_queued_lc_valid &&
+        s_queued_lc.baud_rate == next_lc.baud_rate &&
+        s_queued_lc.stop_bits == next_lc.stop_bits &&
+        s_queued_lc.parity == next_lc.parity &&
+        s_queued_lc.data_bits == next_lc.data_bits) {
+        portEXIT_CRITICAL_SAFE(&s_cdc_mux);
+        return;
+    }
+    s_queued_lc = next_lc;
+    s_queued_lc_valid = true;
+    portEXIT_CRITICAL_SAFE(&s_cdc_mux);
+
     cdc_ctrl_evt_t evt = {
         .type = CDC_CTRL_EVT_LINE_CODING,
-        .lc = {
-            .baud_rate = lc->dwDTERate,
-            .stop_bits = lc->bCharFormat,
-            .parity = lc->bParityType,
-            .data_bits = lc->bDataBits,
-        },
+        .lc = next_lc,
     };
     BaseType_t hpw = pdFALSE;
     (void)xQueueSendFromISR(s_ctrl_q, &evt, &hpw);
@@ -179,9 +197,24 @@ void usbd_cdc_acm_set_rts(uint8_t busid, uint8_t intf, bool rts)
     (void)intf;
     s_rts = rts;
     if (!s_ctrl_q) return;
+    const probe_line_state_t next_ls = {
+        .dtr = s_dtr ? 1U : 0U,
+        .rts = rts ? 1U : 0U,
+    };
+    portENTER_CRITICAL_SAFE(&s_cdc_mux);
+    if (s_queued_ls_valid &&
+        s_queued_ls.dtr == next_ls.dtr &&
+        s_queued_ls.rts == next_ls.rts) {
+        portEXIT_CRITICAL_SAFE(&s_cdc_mux);
+        return;
+    }
+    s_queued_ls = next_ls;
+    s_queued_ls_valid = true;
+    portEXIT_CRITICAL_SAFE(&s_cdc_mux);
+
     cdc_ctrl_evt_t evt = {
         .type = CDC_CTRL_EVT_LINE_STATE,
-        .ls = { .dtr = s_dtr ? 1U : 0U, .rts = rts ? 1U : 0U },
+        .ls = next_ls,
     };
     BaseType_t hpw = pdFALSE;
     (void)xQueueSendFromISR(s_ctrl_q, &evt, &hpw);
@@ -244,11 +277,19 @@ static void usb_event_cb(uint8_t busid, uint8_t event)
         s_in_busy = false;
         s_in_zlp = false;
         s_out_paused = false;
+        portENTER_CRITICAL_SAFE(&s_cdc_mux);
+        s_queued_lc_valid = false;
+        s_queued_ls_valid = false;
+        portEXIT_CRITICAL_SAFE(&s_cdc_mux);
         break;
     case USBD_EVENT_CONFIGURED:
         s_configured = true;
         s_in_busy = false;
         s_out_paused = false;
+        portENTER_CRITICAL_SAFE(&s_cdc_mux);
+        s_queued_lc_valid = false;
+        s_queued_ls_valid = false;
+        portEXIT_CRITICAL_SAFE(&s_cdc_mux);
         usbd_ep_start_read(busid, CDC_OUT_EP, s_out_buf, CDC_MAX_MPS);
         break;
     default:

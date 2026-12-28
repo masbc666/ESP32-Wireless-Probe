@@ -82,16 +82,19 @@ idf.py -p <TX_PORT> flash
 
 ## 接收机 `H2` 接线
 
-| `H2` 脚位 | 信号 (GPIO) | SWD 接法 | JTAG 接法 (STM32G474) |
-| :---: | :--- | :--- | :--- |
-| 4 | `TCK` (`IO38`) | — | `PA14` (JTCK) |
-| 5 | `TDI` (`IO39`) | — | `PA15` (JTDI) |
-| 6 | `TDO` (`IO40`) | — | `PB3` (JTDO) |
-| 7 | `TMS` (`IO41`) | — | `PA13` (JTMS) |
-| 8 | `TRST` (`IO42`) | — | `PB4` (NJTRST, 可选) |
-| 10 / 11 | `SWDIO` / `SWCLK` (`IO33`/`IO34`) | `SWDIO` / `SWCLK` | 不接 |
-| 12 | `nRST` (`IO48`) | `NRST` | `NRST` |
-| 3 / 9 / 13 | `GND` | `GND` | `GND` |
+| `H2` 脚位 | 信号 (GPIO) | SWD 接法 | JTAG 接法 (STM32G474) | JTAG 接法 (ESP32-S3) |
+| :---: | :--- | :--- | :--- | :--- |
+| 4 | `TCK` (`IO38`) | — | `PA14` (JTCK) | `GPIO39` (MTCK) |
+| 5 | `TDI` (`IO39`) | — | `PA15` (JTDI) | `GPIO41` (MTDI) |
+| 6 | `TDO` (`IO40`) | — | `PB3` (JTDO) | `GPIO40` (MTDO) |
+| 7 | `TMS` (`IO41`) | — | `PA13` (JTMS) | `GPIO42` (MTMS) |
+| 8 | `TRST` (`IO42`) | — | `PB4` (NJTRST, 可选) | 不接 |
+| 10 / 11 | `SWDIO` / `SWCLK` (`IO33`/`IO34`) | `SWDIO` / `SWCLK` | 不接 | 不接 |
+| 12 | `nRST` (`IO48`) | `NRST` | `NRST` | `EN` / `RST` (可选，勿双板并联) |
+| 3 / 9 / 13 | `GND` | `GND` | `GND` | `GND` |
+
+> - **零插拔三口共存**：`SWD` 与 `JTAG` 引脚物理分离，可同时接两块目标板（如 `SWD→STM32G474`、`JTAG+USB2 ISP→ESP32-S3`）；切至 `USB ISP` 模式时 `H2` 自动释放为高阻，互不干扰。
+> - **ESP32-S3 外部 JTAG 提示**：出厂默认 JTAG 路由至片内 USB-JTAG，需烧写 `STRAP_JTAG_SEL=1` 并上电将 `GPIO3` 拉低（推荐，可切回内置 USB-JTAG）或烧写 `DIS_USB_JTAG=1`；注意 `TDI→41 / TDO→40 / TMS→42` 切勿按序号直连。
 
 ## 快速使用
 
@@ -99,6 +102,9 @@ idf.py -p <TX_PORT> flash
 # OpenOCD SWD / JTAG（STM32G474 示例）
 openocd -f interface/cmsis-dap.cfg -c "transport select swd; adapter speed 4000" -f target/stm32g4x.cfg -c "init; halt; shutdown"
 openocd -f interface/cmsis-dap.cfg -c "transport select jtag; adapter speed 2000" -f target/stm32g4x.cfg -c "init; scan_chain; shutdown"
+
+# OpenOCD ESP32-S3 双核无线 JTAG（需使用 openocd-esp32）
+openocd -f interface/cmsis-dap.cfg -c "transport select jtag" -f target/esp32s3.cfg -c "adapter speed 4000; init; halt; shutdown"
 
 # 无线串口烧录（将 <CDC_PORT> 替换为发射机枚举出的虚拟串口）
 python -m esptool -p <CDC_PORT> -b 1500000 chip-id

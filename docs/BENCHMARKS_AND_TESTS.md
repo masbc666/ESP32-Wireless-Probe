@@ -204,6 +204,24 @@ RX 累计 `tx_ok=8047 retry=0 fail=0 rx_ok=7974 crc=0 dup=0`。
 
 - 修复 `#3` 后，RX 在穿墙强干扰下主动从 `MCS7-72M` (tier 4) 降档至 `6M-11g` (tier 1)，`B3` 即使 `RSSI` 低至 `-62 dBm` 仍一次通过（`fail=0, crc=0`），`dup` 从 `392` 降至 `244`；`B2` 耗时从 `54.39 s` 降至 `30.17 s`（`dup` 从 `739` 降至 `0`）。
 
+### 7.6 零插拔三接口联合验证（STM32G474 SWD + ESP32-S3 双核 JTAG + USB ISP）
+
+同一台接收机同时挂载：`H2 SWD → STM32G474`、`H2 JTAG → ESP32-S3 (GPIO39/41/40/42)`、`USB2 ISP → ESP32-S3`（近场 `RSSI -21 ~ -28 dBm`，目标 ESP32-S3 已烧写 `STRAP_JTAG_SEL=1` + `GPIO3` 拉低；`openocd-esp32 v0.12.0-esp32-20260831`）。
+
+| 接口与目标 | 工况 / 动作 | 结果 / 关键指标 | 耗时 / 吞吐 | RX `retry / fail / crc / dup` |
+| :--- | :--- | :--- | :--- | :---: |
+| **USB ISP → ESP32-S3** | `1500000` 烧录 `espnow_jammer` (`757,744 B` 等 3 分区) | **`rc=0`**, Hash ✓ | 墙钟 `7.69 s`（app `4.2 s` / **`1430.2 kbit/s`**） | `0 / 0 / 0 / 0` |
+| **USB ISP → ESP32-S3** | `ECHO ON` 二进制回环 `16 KiB` | **`ok=True`** (`16384/16384`) | `1.508 s` (`10.61 KiB/s`) | `4 / 0 / 0 / 1` |
+| **JTAG → ESP32-S3** | `4 MHz`, `CLK HI`, 双核 `Examination` + `halt` + `reg pc` | 双核 `cpu0/cpu1` `0x120034e5` 均 ✓ | `0.72 s`（单核 halt） | `0 / 0 / 0 / 0` |
+| **JTAG → ESP32-S3** | `4 MHz`, `CLK HI`, `program_esp` (`bootloader` 擦写校验 + `partition-table` 校验) | **`rc=0`**, `Verify OK` (识别 `16384 KB` Flash) | 墙钟 `21.14 s`（传 `24 KiB` `3399 ms` / **`7.06 KB/s`**） | — |
+| **JTAG → ESP32-S3** | `1 MHz`, `CLK LO`, 双核检查 + `program_esp verify` | **`rc=0`**, `Existing flash content matches` | 墙钟 **`19.39 s`** | `0 / 0 / 0 / 0` |
+| **SWD → STM32G474** | `4 MHz`, `CLK HI`, 64K SRAM 读写 + 64K Flash 擦写校验读回 | **`rc=0`**, SHA-256 ✓ | 墙钟 **`7.73 s`**（`959/715/2318/559/1615/1158 ms`） | `0 / 0 / 0 / 4` |
+| **SWD → STM32G474** | `4 MHz`, `CLK LO`, 64K SRAM 读写 + 64K Flash `dump` | **`rc=0`** | 墙钟 **`3.04 s`**（`942/720/1000 ms`） | `0 / 0 / 0 / 0` |
+| **SWD → STM32G474** | `1 MHz`, `CLK LO`, 64K SRAM 读写 + 64K Flash `dump` | **`rc=0`**, `DPIDR 0x2ba01477` | 墙钟 **`7.85 s`**（对比 4M 慢 **2.58×**） | — |
+
+- 零插拔连续切换 `ESP32-S3 JTAG (4MHz) → STM32G474 SWD (4MHz)` 全部一次性通过，累计 `fail=0, crc=0`。
+- *踩坑备注*：`openocd-esp32` 的 `program_esp` 必须在 `targets esp32s3.cpu0` 为当前目标时执行，否则会报 `Failed to find bank 'esp32s3.cpu1.flash'`。
+
 ---
 
 ## 8. 待人工实机复测项

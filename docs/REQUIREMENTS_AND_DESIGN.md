@@ -203,7 +203,22 @@ esp32wirelessprobe/
   - RX (`COM5`)：`tx_ok=2230 retry=0 fail=0 rx_ok=2142 crc=0 dup=0`（零重传、零失败、零 CRC 错误、零重复）
   - TX (`COM6`)：`mode=ISP link=1 rssi=-21 tgt=CH343(1A86:55D3) tx=164538 rx=263234`
 
-### 7.6 待人工实机复测项
-- 目标板直连原生 `ESP-USB (303A:1001)`（无 CH343）及 CH340/CP2102 开发板的 `esptool` 无线烧录复测。
+### 7.6 CP2102 + ESP32-C6 热插拔无线烧录实测（2026-12-28）
+- **目标板识别**：热插拔接入后自动切换并上报 `CP210x (10C4:EA60)`（RX/TX 均无需重启）。
+- **`esptool v5.7.0` 全流程实测（`COM8` → ESP-NOW → `CP2102` → ESP32-C6 `98:a3:16:7e:63:dc`, 8MB Flash）**：
+  - `chip-id`（`115200` 自动复位 + stub）：**PASS**
+  - `flash-id`（`460800` 波特率切换）：**PASS**（`Manufacturer: 20, Device: 4017, 8MB`）
+  - `read-flash 64 KiB` @ `460800`：`1.8 s`（**`296.8 kbit/s`**）→ **PASS**
+  - `read-flash 64 KiB` @ `921600`：`1.2 s`（**`438.7 kbit/s`**）→ **PASS**（与 `460800` SHA-256 一致：`8AE2F73F3C3BE13BB00BF692F0C293EDAD97B07332DDD59FDC8F42B2F9CFC83A`）
+  - `write-flash 64 KiB --no-compress`（空闲顶部 `0x7F0000`）@ `460800`：`2.4 s`（**`216.5 kbit/s`**，`Hash of data verified`）→ **PASS**
+  - `verify-flash 64 KiB`（`0x7F0000`）@ `921600`：`Verification successful (digest matched)` → **PASS**
+  - `erase-region 0x7F0000 0x10000`（恢复空白）：`0.1 s` → **PASS**
+  - 无线 UART0 实时启动日志（RTS 自动复位后 `115200`）：完整无损收到 ESP32-C6 启动日志 → **PASS**
+- **双端累计统计**：
+  - RX (`COM5`)：`tx_ok=6299 retry=0 fail=0 rx_ok=5419 crc=0 dup=0`（累计零重传、零失败、零 CRC 错误、零重复）
+  - TX (`COM6`)：`mode=ISP link=1 rssi=-29 tgt=CP210x(10C4:EA60) tx=142044 rx=269681`
+
+### 7.7 待人工实机复测项
+- 目标板直连原生 `ESP-USB (303A:1001)`（无桥接芯片）及 CH340/FTDI 开发板的 `esptool` 无线烧录复测。
 - 目标板 JTAG 接口（`IO38..42`）连接实测。
 

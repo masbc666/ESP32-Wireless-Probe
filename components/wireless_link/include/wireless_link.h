@@ -38,6 +38,7 @@ typedef struct {
     /* Called inside Wi-Fi RX task context — MUST be fast & non-blocking! */
     void (*on_dap_abort)(void);
     void (*on_sys_mode)(probe_mode_t mode);
+    void (*on_sys_dap_fast_clk)(bool fast_clk);
     void (*on_sys_target_status)(const probe_usb_target_info_t *info);
     /* Called inside Wi-Fi RX task context for accepted ordered CDC data chunks.
      * Return remaining RX credit count (0..255, e.g. free_bytes / 1024). */
@@ -63,6 +64,7 @@ void wl_get_local_mac(uint8_t mac_out[6]);
 /* ---- CH_SYS ---- */
 esp_err_t wl_sys_ping(probe_mode_t local_mode, const probe_usb_target_info_t *target_info);
 esp_err_t wl_sys_set_mode(probe_mode_t mode, uint32_t timeout_ms);
+esp_err_t wl_sys_set_dap_fast_clk(bool fast_clk, uint32_t timeout_ms);
 esp_err_t wl_sys_send_target_status(const probe_usb_target_info_t *info);
 esp_err_t wl_sys_send_credit_update(uint8_t credits);
 
@@ -70,6 +72,9 @@ esp_err_t wl_sys_send_credit_update(uint8_t credits);
 void wl_dap_set_rx_notify_task(TaskHandle_t task);
 esp_err_t wl_dap_send_request(const uint8_t *req, uint16_t req_len,
                               uint8_t gen, uint8_t *seq_out);
+esp_err_t wl_dap_enqueue_request(const uint8_t *req, uint16_t req_len,
+                                 uint8_t gen, uint8_t *seq_out,
+                                 uint32_t timeout_ms);
 esp_err_t wl_dap_resend_request(const uint8_t *req, uint16_t req_len,
                                 uint8_t seq, uint8_t gen);
 esp_err_t wl_dap_recv_response(uint8_t *resp, uint16_t *resp_len,
@@ -81,7 +86,7 @@ esp_err_t wl_dap_exchange(const uint8_t *req, uint16_t req_len,
 esp_err_t wl_dap_send_abort(uint8_t gen);
 esp_err_t wl_dap_recv_request(uint8_t *req, uint16_t *req_len,
                               uint8_t *seq, uint8_t *gen,
-                              TickType_t timeout);
+                              bool *queued_out, TickType_t timeout);
 esp_err_t wl_dap_send_response(const uint8_t *resp, uint16_t resp_len,
                                uint8_t seq, uint8_t gen);
 void wl_dap_set_abort_poll(bool (*fn)(void));

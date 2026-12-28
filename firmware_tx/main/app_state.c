@@ -8,14 +8,16 @@
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static app_state_snapshot_t s_st;
 static void (*s_switch_cb)(probe_mode_t);
+static void (*s_clk_sync_cb)(bool);
 
-void app_state_init(probe_mode_t mode, uint16_t pkt_size, bool compat, bool lcd_flipped)
+void app_state_init(probe_mode_t mode, uint16_t pkt_size, bool compat, bool dap_fast_clk, bool lcd_flipped)
 {
     portENTER_CRITICAL(&s_mux);
     memset(&s_st, 0, sizeof(s_st));
     s_st.mode = mode;
     s_st.dap_packet_size = pkt_size;
     s_st.dap_compat = compat;
+    s_st.dap_fast_clk = dap_fast_clk;
     s_st.dap_state = APP_DAP_STATE_READY;
     s_st.rssi = -127;
     s_st.baud_rate = 115200U;
@@ -38,6 +40,25 @@ void app_state_set_dap_mode(uint16_t pkt_size, bool compat)
     s_st.dap_packet_size = pkt_size;
     s_st.dap_compat = compat;
     portEXIT_CRITICAL(&s_mux);
+}
+
+void app_state_set_dap_fast_clk(bool fast_clk)
+{
+    portENTER_CRITICAL(&s_mux);
+    s_st.dap_fast_clk = fast_clk;
+    portEXIT_CRITICAL(&s_mux);
+}
+
+void app_state_set_clk_sync_cb(void (*cb)(bool fast_clk))
+{
+    s_clk_sync_cb = cb;
+}
+
+void app_state_request_dap_clk_sync(bool fast_clk)
+{
+    if (s_clk_sync_cb) {
+        s_clk_sync_cb(fast_clk);
+    }
 }
 
 void app_state_set_dap_state(app_dap_state_t st)

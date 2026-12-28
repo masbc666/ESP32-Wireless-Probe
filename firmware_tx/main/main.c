@@ -18,6 +18,9 @@ static const char *TAG = "tx_main";
 static probe_mode_t s_boot_mode;
 static volatile bool s_switch_req;
 static volatile probe_mode_t s_switch_target;
+static volatile bool s_clk_sync_req;
+static volatile bool s_clk_sync_val;
+static TaskHandle_t s_sys_task;
 
 static void on_target_status(const probe_usb_target_info_t *info)
 {
@@ -28,6 +31,18 @@ static void on_mode_switch_requested(probe_mode_t next_mode)
 {
     s_switch_target = next_mode;
     s_switch_req = true;
+    if (s_sys_task) {
+        xTaskNotifyGive(s_sys_task);
+    }
+}
+
+static void on_dap_clk_sync_requested(bool fast_clk)
+{
+    s_clk_sync_val = fast_clk;
+    s_clk_sync_req = true;
+    if (s_sys_task) {
+        xTaskNotifyGive(s_sys_task);
+    }
 }
 
 static void console_cmd_task(void *arg)
@@ -63,11 +78,19 @@ static void console_cmd_task(void *arg)
                     live_ok = usb_dap_mode_set_packet_size(sz, false);
                 }
                 ESP_LOGI(TAG, "[CMD] pkt=%u saved=%s live=%d", (unsigned)sz, esp_err_to_name(err), live_ok ? 1 : 0);
+            } else if (strcmp(line, "CLK HI") == 0 || strcmp(line, "CLK LO") == 0) {
+                const bool fast = (strcmp(line, "CLK HI") == 0);
+                app_state_set_dap_fast_clk(fast);
+                const esp_err_t err = app_settings_save_dap_fast_clk(fast);
+                on_dap_clk_sync_requested(fast);
+                ESP_LOGI(TAG, "[CMD] clk=%s saved=%s", fast ? "HI" : "LO", esp_err_to_name(err));
             } else if (strcmp(line, "STATUS") == 0) {
                 app_state_snapshot_t st;
                 app_state_get(&st);
-                ESP_LOGI(TAG, "[CMD] mode=%s link=%d rssi=%d flip=%d tgt=%s(%04X:%04X) baud=%lu dtr=%d rts=%d tx=%lu rx=%lu",
+                ESP_LOGI(TAG, "[CMD] mode=%s clk=%s rate=%u link=%d rssi=%d flip=%d tgt=%s(%04X:%04X) baud=%lu dtr=%d rts=%d tx=%lu rx=%lu",
                          st.mode == PROBE_MODE_DAP ? "DAP" : "ISP",
+                         st.dap_fast_clk ? "HI" : "LO",
+                         (unsigned)wl_get_rate_tier(),
                          st.link_online ? 1 : 0, (int)st.rssi, st.lcd_flipped ? 1 : 0,
                          st.target.label, st.target.vid, st.target.pid,
                          (unsigned long)st.baud_rate, st.dtr ? 1 : 0, st.rts ? 1 : 0,
@@ -97,9 +120,16 @@ static void sys_task(void *arg)
             esp_restart();
         }
 
+        if (s_clk_sync_req) {
+            const bool fast = s_clk_sync_val;
+            s_clk_sync_req = false;
+            const esp_err_t cerr = wl_sys_set_dap_fast_clk(fast, 600);
+            ESP_LOGI(TAG, "Synced DAP clock -> %s (%s)", fast ? "HI" : "LO", esp_err_to_name(cerr));
+        }
+
         (void)wl_sys_ping(s_boot_mode, NULL);
         app_state_set_link(wl_is_peer_online(), wl_get_last_rssi());
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
     }
 }
 
@@ -112,14 +142,16 @@ void app_main(void)
     app_settings_load(&cfg);
     s_boot_mode = cfg.mode;
 
-    app_state_init(cfg.mode, cfg.dap_packet_size, cfg.dap_compat, cfg.lcd_flipped);
+    app_state_init(cfg.mode, cfg.dap_packet_size, cfg.dap_compat, cfg.dap_fast_clk, cfg.lcd_flipped);
     app_state_set_switch_cb(on_mode_switch_requested);
+    app_state_set_clk_sync_cb(on_dap_clk_sync_requested);
 
     (void)ui_lvgl_init();
 
     const wl_callbacks_t cbs = {
         .on_dap_abort = NULL,
         .on_sys_mode = NULL,
+        .on_sys_dap_fast_clk = NULL,
         .on_sys_target_status = on_target_status,
         .on_cdc_data = usb_cdc_mode_on_uplink_data,
         .get_cdc_credits = usb_cdc_mode_get_credits,
@@ -129,6 +161,7 @@ void app_main(void)
         ESP_LOGE(TAG, "ESP-NOW init failed; USB remains available");
     } else {
         (void)wl_sys_set_mode(s_boot_mode, 400);
+        (void)wl_sys_set_dap_fast_clk(cfg.dap_fast_clk, 400);
     }
 
     if (s_boot_mode == PROBE_MODE_DAP) {
@@ -137,7 +170,7 @@ void app_main(void)
         ESP_ERROR_CHECK(usb_cdc_mode_start());
     }
 
-    xTaskCreatePinnedToCore(sys_task, "tx_sys", 4096, NULL, 3, NULL, 0);
+    xTaskCreatePinnedToCore(sys_task, "tx_sys", 4096, NULL, 3, &s_sys_task, 0);
     xTaskCreatePinnedToCore(console_cmd_task, "tx_cmd", 3072, NULL, 2, NULL, 0);
     ESP_LOGI(TAG, "Transmitter ready in mode: %s",
              (s_boot_mode == PROBE_MODE_DAP) ? "DAP/JTAG" : "USB_ISP");

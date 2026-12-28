@@ -1,6 +1,7 @@
 #include <string.h>
 
 #include "dap_defs.h"
+#include "dap_gpio.h"
 #include "dap_protocol.h"
 #include "driver/uart.h"
 #include "esp_log.h"
@@ -14,6 +15,8 @@ static const char *TAG = "rx_main";
 
 static volatile probe_mode_t s_mode = PROBE_MODE_DAP;
 static volatile bool s_mode_dirty;
+static volatile bool s_dap_fast_clk = true;
+static volatile bool s_clk_dirty;
 static TaskHandle_t s_hb_task;
 
 static void on_dap_abort(void)
@@ -32,6 +35,24 @@ static void on_sys_mode(probe_mode_t mode)
     }
 }
 
+static void on_sys_dap_fast_clk(bool fast_clk)
+{
+    if (fast_clk != s_dap_fast_clk) {
+        s_dap_fast_clk = fast_clk;
+        s_clk_dirty = true;
+        if (s_hb_task) {
+            xTaskNotifyGive(s_hb_task);
+        }
+    }
+}
+
+static void on_queued_resp_cb(const uint8_t *resp, uint16_t resp_len,
+                              uint8_t seq, uint8_t gen, void *ctx)
+{
+    (void)ctx;
+    (void)wl_dap_send_response(resp, resp_len, seq, gen);
+}
+
 static void dap_rx_task(void *arg)
 {
     (void)arg;
@@ -42,7 +63,8 @@ static void dap_rx_task(void *arg)
         uint16_t req_len = sizeof(req);
         uint8_t seq = 0;
         uint8_t gen = 0;
-        if (wl_dap_recv_request(req, &req_len, &seq, &gen, portMAX_DELAY) != ESP_OK) {
+        bool is_queued = false;
+        if (wl_dap_recv_request(req, &req_len, &seq, &gen, &is_queued, portMAX_DELAY) != ESP_OK) {
             continue;
         }
         if (req_len == 0U) {
@@ -50,13 +72,24 @@ static void dap_rx_task(void *arg)
         }
         if (req[0] == ID_DAP_TransferAbort) {
             dap_protocol_abort_transfer();
+            dap_protocol_queue_clear();
             continue;
         }
         if (s_mode != PROBE_MODE_DAP) {
+            dap_protocol_queue_clear();
             resp[0] = req[0];
             resp[1] = DAP_ERROR;
             (void)wl_dap_send_response(resp, 2U, seq, gen);
             continue;
+        }
+        if (is_queued) {
+            if (dap_protocol_queue_push(req, req_len, seq, gen)) {
+                continue;
+            }
+            dap_protocol_queue_flush(on_queued_resp_cb, NULL);
+        }
+        if (dap_protocol_queue_count() > 0U) {
+            dap_protocol_queue_flush(on_queued_resp_cb, NULL);
         }
 
         const uint16_t resp_len = dap_protocol_execute(req, req_len, resp);
@@ -91,8 +124,10 @@ static void console_cmd_task(void *arg)
                 usb_host_bridge_get_target_info(&info);
                 wl_stats_t ws;
                 wl_get_stats(&ws);
-                ESP_LOGI(TAG, "[CMD] mode=%s loopback=%d tgt=%s(%04X:%04X) tx_ok=%lu retry=%lu fail=%lu rx_ok=%lu crc=%lu dup=%lu",
+                ESP_LOGI(TAG, "[CMD] mode=%s clk=%s rate=%u loopback=%d tgt=%s(%04X:%04X) tx_ok=%lu retry=%lu fail=%lu rx_ok=%lu crc=%lu dup=%lu",
                          s_mode == PROBE_MODE_DAP ? "DAP" : "ISP",
+                         dap_gpio_get_fast_mode() ? "HI" : "LO",
+                         (unsigned)wl_get_rate_tier(),
                          usb_host_bridge_is_loopback() ? 1 : 0,
                          info.label, info.vid, info.pid,
                          (unsigned long)ws.tx_ok, (unsigned long)ws.tx_retry, (unsigned long)ws.tx_fail,
@@ -121,6 +156,11 @@ static void heartbeat_task(void *arg)
                 ESP_LOGI(TAG, "Switched to mode: DAP/JTAG");
             }
         }
+        if (s_clk_dirty) {
+            s_clk_dirty = false;
+            dap_gpio_set_fast_mode(s_dap_fast_clk);
+            ESP_LOGI(TAG, "DAP clock mode -> %s", s_dap_fast_clk ? "HIGH-SPEED" : "LOW-SPEED");
+        }
         probe_usb_target_info_t info;
         usb_host_bridge_get_target_info(&info);
         (void)wl_sys_ping(s_mode, &info);
@@ -136,6 +176,7 @@ void app_main(void)
     const wl_callbacks_t cbs = {
         .on_dap_abort = on_dap_abort,
         .on_sys_mode = on_sys_mode,
+        .on_sys_dap_fast_clk = on_sys_dap_fast_clk,
         .on_sys_target_status = NULL,
         .on_cdc_data = usb_host_bridge_on_downlink_data,
         .get_cdc_credits = usb_host_bridge_get_credits,

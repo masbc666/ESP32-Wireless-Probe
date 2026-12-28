@@ -39,6 +39,8 @@ void dap_gpio_setup_swd(void);
 void dap_gpio_setup_jtag(void);
 void dap_gpio_disable_all(void);
 void dap_gpio_set_clock(uint32_t clock_hz);
+void dap_gpio_set_fast_mode(bool enable);
+bool dap_gpio_get_fast_mode(void);
 uint8_t dap_gpio_read_swj_pins(uint8_t active_port);
 void dap_gpio_write_swj_pins(uint8_t active_port, uint8_t value, uint8_t select);
 void dap_gpio_reset_target(void);

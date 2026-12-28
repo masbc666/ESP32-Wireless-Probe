@@ -33,6 +33,7 @@ _Static_assert(WL_MAX_FRAME_LEN <= ESP_NOW_MAX_DATA_LEN_V2,
 #define WL_FLAG_ABORT_FAST    (1U << 0)
 #define WL_FLAG_REQ_ACK       (1U << 1)
 #define WL_FLAG_IS_RESP       (1U << 2)
+#define WL_FLAG_DAP_QUEUE     (1U << 3)
 
 /* ACK Codes (CH_ACK payload[0] = code, payload[1] = acked_channel, payload[2] = credits) */
 #define WL_ACK_OK             0x00U
@@ -47,6 +48,9 @@ _Static_assert(WL_MAX_FRAME_LEN <= ESP_NOW_MAX_DATA_LEN_V2,
 #define WL_SYS_SET_MODE       0x03U
 #define WL_SYS_TARGET_STATUS  0x04U
 #define WL_SYS_CDC_CREDIT     0x05U
+#define WL_SYS_SET_DAP_CLK    0x06U
+
+#define WL_SYS_FLAG_DAP_FAST_CLK (1U << 0)
 
 typedef struct {
     uint8_t channel;
@@ -62,7 +66,7 @@ typedef struct __attribute__((packed)) {
     uint8_t subtype;
     uint8_t mode;
     uint8_t credits;
-    uint8_t reserved;
+    uint8_t flags;
     probe_usb_target_info_t target;
 } wl_sys_hb_t;
 

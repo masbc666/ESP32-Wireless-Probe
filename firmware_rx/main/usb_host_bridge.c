@@ -72,6 +72,8 @@ static bool s_applied_ls_valid;
 
 static StreamBufferHandle_t s_uplink_sb;   /* Target USB -> Wireless -> TX */
 static StreamBufferHandle_t s_downlink_sb; /* TX -> Wireless -> Target USB */
+static volatile bool s_dl_drain_req;
+static volatile bool s_ul_drain_req;
 static QueueHandle_t s_new_dev_q;
 static QueueHandle_t s_ctrl_q;
 
@@ -115,16 +117,16 @@ void usb_host_bridge_set_enabled(bool enabled)
 {
     s_enabled = enabled;
     if (!enabled) {
-        xStreamBufferReset(s_uplink_sb);
-        xStreamBufferReset(s_downlink_sb);
+        s_dl_drain_req = true;
+        s_ul_drain_req = true;
     }
 }
 
 void usb_host_bridge_set_loopback(bool enabled)
 {
     s_loopback = enabled;
-    xStreamBufferReset(s_uplink_sb);
-    xStreamBufferReset(s_downlink_sb);
+    s_dl_drain_req = true;
+    s_ul_drain_req = true;
     if (enabled && s_dev_hdl == NULL) {
         set_target_info(true, PROBE_USB_DRV_CDC, 0xCAFE, 0x100B, "LOOPBACK");
         ESP_LOGI(TAG, "[LOOPBACK] Enabled (software echo active when no USB target attached)");
@@ -491,6 +493,11 @@ static void bridge_downlink_task(void *arg)
     uint8_t last_credits = 255U;
 
     for (;;) {
+        if (s_dl_drain_req) {
+            s_dl_drain_req = false;
+            while (xStreamBufferReceive(s_downlink_sb, buf, sizeof(buf), 0) > 0U) {
+            }
+        }
         if (s_disconn_hdl != NULL && s_disconn_hdl == s_dev_hdl) {
             close_active_device(true);
         }
@@ -530,6 +537,11 @@ static void bridge_uplink_task(void *arg)
     (void)arg;
     static uint8_t buf[BRIDGE_CHUNK_SIZE];
     for (;;) {
+        if (s_ul_drain_req) {
+            s_ul_drain_req = false;
+            while (xStreamBufferReceive(s_uplink_sb, buf, sizeof(buf), 0) > 0U) {
+            }
+        }
         size_t got = xStreamBufferReceive(s_uplink_sb, buf, sizeof(buf), pdMS_TO_TICKS(50));
         if (got == 0U || !s_enabled) {
             if (s_enabled) {

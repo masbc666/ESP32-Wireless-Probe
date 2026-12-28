@@ -25,3 +25,7 @@ Thumbs.db
 compile_commands.json
 __pycache__/
 *.pyc
+
+# Prevent accidental commit of local reference photos
+hardware/*.[jJ][pP][gG]
+hardware/*.[jJ][pP][eE][gG]

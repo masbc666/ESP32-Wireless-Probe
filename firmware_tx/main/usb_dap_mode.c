@@ -37,6 +37,7 @@ static const char *TAG = "usb_dap";
 #define DAP_REQ_QUEUE_DEPTH            8U
 #define DAP_REQ_QUEUE_MASK             (DAP_REQ_QUEUE_DEPTH - 1U)
 #define DAP_INFLIGHT_MAX               4U
+#define DAP_INFLIGHT_SLOTS             8U
 #define DAP_RETRY_SLICE_MS             220U
 #define DAP_RETRY_MAX                  12U
 
@@ -89,7 +90,7 @@ static uint8_t s_resp_head;
 static uint8_t s_resp_tail;
 static uint8_t s_resp_count;
 
-static dap_inflight_slot_t s_inflight[DAP_INFLIGHT_MAX];
+static dap_inflight_slot_t s_inflight[DAP_INFLIGHT_SLOTS];
 static uint8_t s_inflight_cnt;
 
 static TaskHandle_t s_dap_task;
@@ -104,8 +105,8 @@ static volatile bool s_in_zlp_pending;
 static uint8_t s_rx_acc[DAP_PACKET_SIZE];
 static uint16_t s_rx_acc_len;
 static uint16_t s_rx_acc_needed;
-static uint16_t s_compat_complete_len;
-static int64_t s_compat_complete_us;
+static volatile uint16_t s_compat_complete_len;
+static volatile int64_t s_compat_complete_us;
 static uint8_t s_compat_host_mode; /* 0=unknown, 1=compact, 2=padded */
 
 static char s_serial_str[13] = "000000000000";
@@ -572,28 +573,33 @@ static void dap_tx_task(void *arg)
             s_inflight_cnt = 0U;
         }
 
-        if (s_pkt_compat && s_compat_complete_len != 0U) {
-            const int64_t elapsed = esp_timer_get_time() - s_compat_complete_us;
+        if (s_pkt_compat) {
+            const int64_t now_us = esp_timer_get_time();
             const int64_t defer = (s_compat_host_mode == 2U) ? DAP_COMPAT_PADDED_DEFER_US : DAP_COMPAT_DEFER_US;
-            if (elapsed >= defer) {
-                if (s_size_locked && s_compat_host_mode == 0U) {
-                    s_compat_host_mode = 1U;
-                }
-                portENTER_CRITICAL_SAFE(&s_usb_mux);
-                if (s_req_count < DAP_REQ_QUEUE_DEPTH) {
+            portENTER_CRITICAL_SAFE(&s_usb_mux);
+            if (s_compat_complete_len != 0U && s_rx_acc_len > 0U && s_req_count < DAP_REQ_QUEUE_DEPTH) {
+                const int64_t elapsed = now_us - s_compat_complete_us;
+                if (elapsed >= defer) {
+                    if (s_size_locked && s_compat_host_mode == 0U) {
+                        s_compat_host_mode = 1U;
+                    }
                     uint16_t flen = s_compat_complete_len;
-                    if (flen == 0U || flen > s_rx_acc_len) flen = s_rx_acc_len;
-                    dap_pkt_item_t *slot = &s_req_ring[s_req_head];
-                    slot->len = flen;
-                    slot->gen = s_session_gen;
-                    memcpy(slot->data, s_rx_acc, flen);
-                    s_req_head = (uint8_t)((s_req_head + 1U) & DAP_REQ_QUEUE_MASK);
-                    s_req_count++;
+                    if (flen > s_rx_acc_len) {
+                        flen = s_rx_acc_len;
+                    }
+                    if (flen > 0U) {
+                        dap_pkt_item_t *slot = &s_req_ring[s_req_head];
+                        slot->len = flen;
+                        slot->gen = s_session_gen;
+                        memcpy(slot->data, s_rx_acc, flen);
+                        s_req_head = (uint8_t)((s_req_head + 1U) & DAP_REQ_QUEUE_MASK);
+                        s_req_count++;
+                        did_work = true;
+                    }
                     acc_reset();
-                    did_work = true;
                 }
-                portEXIT_CRITICAL_SAFE(&s_usb_mux);
             }
+            portEXIT_CRITICAL_SAFE(&s_usb_mux);
         }
 
         /* 1. Drain all ready wireless DAP responses and match by (seq, gen) */
@@ -692,6 +698,93 @@ static void dap_tx_task(void *arg)
                 continue;
             }
 
+            if (peek_id == ID_DAP_QueueCommands) {
+                uint8_t q_cnt = 0U;
+                bool has_trigger = false;
+                bool trigger_is_barrier = false;
+                portENTER_CRITICAL_SAFE(&s_usb_mux);
+                while (q_cnt < s_req_count && q_cnt < DAP_INFLIGHT_SLOTS) {
+                    const uint8_t idx = (uint8_t)((s_req_tail + q_cnt) & DAP_REQ_QUEUE_MASK);
+                    if (s_req_ring[idx].data[0] != ID_DAP_QueueCommands) {
+                        has_trigger = true;
+                        const uint8_t trig_id = s_req_ring[idx].data[0];
+                        trigger_is_barrier = is_local_cmd_id(trig_id) || (trig_id == ID_DAP_Disconnect);
+                        break;
+                    }
+                    q_cnt++;
+                }
+                portEXIT_CRITICAL_SAFE(&s_usb_mux);
+
+                /* Hold queued packets until a trigger command arrives or the ring is full */
+                if (!has_trigger && q_cnt < DAP_REQ_QUEUE_DEPTH) {
+                    break;
+                }
+                if (s_inflight_cnt > 0U) {
+                    break;
+                }
+
+                uint8_t batch_total = (has_trigger && !trigger_is_barrier) ? (uint8_t)(q_cnt + 1U) : q_cnt;
+                if (batch_total > DAP_INFLIGHT_SLOTS) {
+                    batch_total = DAP_INFLIGHT_SLOTS;
+                }
+
+                portENTER_CRITICAL_SAFE(&s_usb_mux);
+                for (uint8_t i = 0; i < batch_total; i++) {
+                    dap_pkt_item_t *rslot = &s_req_ring[s_req_tail];
+                    dap_inflight_slot_t *sl = &s_inflight[i];
+                    sl->req_len = rslot->len;
+                    sl->gen = rslot->gen;
+                    memcpy(sl->req_data, rslot->data, rslot->len);
+                    sl->resp_ready = 0U;
+                    sl->resp_len = 0U;
+                    sl->retries = 0U;
+                    s_req_tail = (uint8_t)((s_req_tail + 1U) & DAP_REQ_QUEUE_MASK);
+                    s_req_count--;
+                }
+                start_out_if_ready();
+                portEXIT_CRITICAL_SAFE(&s_usb_mux);
+
+                s_size_locked = true;
+                s_controls_locked = true;
+                app_state_set_dap_state(APP_DAP_STATE_ACTIVE);
+
+                for (uint8_t i = 0; i + 1U < batch_total; i++) {
+                    dap_inflight_slot_t *sl = &s_inflight[i];
+                    uint8_t seq = 0U;
+                    const esp_err_t eret = wl_dap_enqueue_request(sl->req_data, sl->req_len,
+                                                                  sl->gen, &seq, DAP_REMOTE_TIMEOUT_MS);
+                    if (eret != ESP_OK) {
+                        ESP_LOGW(TAG, "DAP queue enqueue[%u] failed: %s", (unsigned)i, esp_err_to_name(eret));
+                        sl->resp_data[0] = (sl->req_len > 0U) ? sl->req_data[0] : 0U;
+                        sl->resp_data[1] = 0U;
+                        sl->resp_len = 2U;
+                        sl->resp_ready = 1U;
+                    } else {
+                        sl->seq = seq;
+                    }
+                }
+                dap_inflight_slot_t *last = &s_inflight[batch_total - 1U];
+                uint8_t seq = 0U;
+                const esp_err_t sret = wl_dap_send_request(last->req_data, last->req_len, last->gen, &seq);
+                if (sret == ESP_ERR_INVALID_ARG || sret == ESP_ERR_INVALID_STATE) {
+                    ESP_LOGW(TAG, "DAP batch trigger rejected: %s", esp_err_to_name(sret));
+                    last->resp_data[0] = (last->req_len > 0U) ? last->req_data[0] : 0U;
+                    last->resp_data[1] = DAP_ERROR;
+                    last->resp_len = 2U;
+                    last->resp_ready = 1U;
+                } else {
+                    last->seq = seq;
+                }
+
+                const TickType_t now_tick = xTaskGetTickCount();
+                for (uint8_t i = 0; i < batch_total; i++) {
+                    s_inflight[i].sent_tick = now_tick;
+                }
+                s_inflight_cnt = batch_total;
+                did_work = true;
+                break;
+            }
+
             if (s_inflight_cnt >= DAP_INFLIGHT_MAX) {
                 break;
             }
@@ -708,7 +801,7 @@ static void dap_tx_task(void *arg)
             start_out_if_ready();
             portEXIT_CRITICAL_SAFE(&s_usb_mux);
 
-            if (is_target_cmd(sl->req_data[0])) {
+            if (sl->req_len > 0U && is_target_cmd(sl->req_data[0])) {
                 s_size_locked = true;
                 s_controls_locked = true;
                 app_state_set_dap_state(APP_DAP_STATE_ACTIVE);
@@ -719,8 +812,16 @@ static void dap_tx_task(void *arg)
             sl->retries = 0U;
             sl->sent_tick = xTaskGetTickCount();
             uint8_t seq = 0U;
-            (void)wl_dap_send_request(sl->req_data, sl->req_len, sl->gen, &seq);
-            sl->seq = seq;
+            const esp_err_t sret = wl_dap_send_request(sl->req_data, sl->req_len, sl->gen, &seq);
+            if (sret == ESP_ERR_INVALID_ARG || sret == ESP_ERR_INVALID_STATE) {
+                ESP_LOGW(TAG, "DAP send rejected (len=%u): %s", (unsigned)sl->req_len, esp_err_to_name(sret));
+                sl->resp_data[0] = (sl->req_len > 0U) ? sl->req_data[0] : 0U;
+                sl->resp_data[1] = DAP_ERROR;
+                sl->resp_len = 2U;
+                sl->resp_ready = 1U;
+            } else {
+                sl->seq = seq;
+            }
             s_inflight_cnt++;
             did_work = true;
         }

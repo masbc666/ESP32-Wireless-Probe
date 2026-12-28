@@ -9,6 +9,8 @@ static const char *TAG = "dap_gpio";
 
 uint32_t g_dap_half_period_cycles = 120U;
 bool g_dap_fast_clock = false;
+static bool s_fast_mode_enabled = true;
+static uint32_t s_last_clock_hz = DAP_DEFAULT_SWJ_CLOCK_HZ;
 
 static void cfg_output(gpio_num_t pin, int level)
 {
@@ -40,21 +42,38 @@ void dap_gpio_set_clock(uint32_t clock_hz)
     if (clock_hz == 0U) {
         clock_hz = DAP_DEFAULT_SWJ_CLOCK_HZ;
     }
+    s_last_clock_hz = clock_hz;
     const uint32_t cpu_hz = (uint32_t)CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ * 1000000U;
-    /* Account for ~14 CPU cycles of register/loop overhead per half-period */
-    if (clock_hz >= 4000000U) {
+    /* High-speed mode uses 4-nop fast clock >=4 MHz and compensates ~14 cycles overhead.
+     * Low-speed mode omits overhead subtraction so edge frequency never exceeds requested clock_hz. */
+    if (s_fast_mode_enabled && clock_hz >= 4000000U) {
         g_dap_fast_clock = true;
         g_dap_half_period_cycles = 1U;
         return;
     }
     g_dap_fast_clock = false;
     uint32_t cycles = cpu_hz / (clock_hz * 2U);
-    if (cycles > 16U) {
-        cycles -= 14U;
-    } else {
+    if (s_fast_mode_enabled) {
+        if (cycles > 16U) {
+            cycles -= 14U;
+        } else {
+            cycles = 1U;
+        }
+    } else if (cycles < 1U) {
         cycles = 1U;
     }
     g_dap_half_period_cycles = cycles;
+}
+
+void dap_gpio_set_fast_mode(bool enable)
+{
+    s_fast_mode_enabled = enable;
+    dap_gpio_set_clock(s_last_clock_hz);
+}
+
+bool dap_gpio_get_fast_mode(void)
+{
+    return s_fast_mode_enabled;
 }
 
 void dap_gpio_init(void)

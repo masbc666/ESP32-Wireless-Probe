@@ -8,10 +8,21 @@
 #include "dap_swd.h"
 #include "esp_rom_sys.h"
 
+#define DAP_QUEUE_MAX_SLOTS 7U
+
+typedef struct {
+    uint16_t len;
+    uint8_t seq;
+    uint8_t gen;
+    uint8_t data[DAP_PACKET_SIZE];
+} dap_queued_cmd_t;
+
 static uint8_t s_active_port;
 static dap_transfer_config_t s_tcfg;
 static dap_jtag_config_t s_jcfg;
 static volatile bool s_transfer_abort;
+static dap_queued_cmd_t s_q_items[DAP_QUEUE_MAX_SLOTS];
+static uint8_t s_q_count;
 
 static inline uint32_t read_u32(const uint8_t *p)
 {
@@ -412,7 +423,6 @@ static uint16_t cmd_transfer(const uint8_t *req, uint16_t req_len, uint8_t *resp
                 ack = transfer_retry(rv, &data, &ts);
                 if (ack != DAP_TRANSFER_OK) {
                     resp_val = ack;
-                    resp_cnt++;
                     break;
                 }
                 while (req_cnt > 0U && !s_transfer_abort && in < req_len && (out + 8U) <= DAP_PACKET_SIZE) {
@@ -427,19 +437,26 @@ static uint16_t cmd_transfer(const uint8_t *req, uint16_t req_len, uint8_t *resp
                     ack = transfer_retry(cur_rv, &data, &ts);
                     if (ack != DAP_TRANSFER_OK) {
                         resp_val = ack;
-                        resp_cnt++;
                         break;
                     }
-                    append_u32(resp, &out, data);
+                    if (!append_u32(resp, &out, data)) {
+                        resp_val = DAP_TRANSFER_ERROR;
+                        ack = DAP_TRANSFER_ERROR;
+                        break;
+                    }
                     resp_cnt++;
                 }
                 if (ack == DAP_TRANSFER_OK && !s_transfer_abort) {
                     ack = transfer_retry((uint8_t)(DP_RDBUFF | DAP_TRANSFER_RnW), &data, &ts);
-                    if (ack == DAP_TRANSFER_OK) {
-                        append_u32(resp, &out, data);
-                    }
                     resp_val = ack;
-                    resp_cnt++;
+                    if (ack == DAP_TRANSFER_OK) {
+                        if (append_u32(resp, &out, data)) {
+                            resp_cnt++;
+                        } else {
+                            resp_val = DAP_TRANSFER_ERROR;
+                            ack = DAP_TRANSFER_ERROR;
+                        }
+                    }
                 }
                 if (ack != DAP_TRANSFER_OK) {
                     break;
@@ -447,8 +464,8 @@ static uint16_t cmd_transfer(const uint8_t *req, uint16_t req_len, uint8_t *resp
                 continue;
             } else {
                 ack = read_register(rv, &data, &ts);
-                if (ack == DAP_TRANSFER_OK) {
-                    append_u32(resp, &out, data);
+                if (ack == DAP_TRANSFER_OK && !append_u32(resp, &out, data)) {
+                    ack = DAP_TRANSFER_ERROR;
                 }
             }
         } else {
@@ -470,10 +487,10 @@ static uint16_t cmd_transfer(const uint8_t *req, uint16_t req_len, uint8_t *resp
             append_u32(resp, &out, ts);
         }
         resp_val = ack;
-        resp_cnt++;
         if (ack != DAP_TRANSFER_OK) {
             break;
         }
+        resp_cnt++;
     }
 
     resp[1] = resp_cnt;
@@ -593,6 +610,7 @@ static uint16_t process_one(const uint8_t *req, uint16_t req_len, uint8_t *resp,
     case ID_DAP_Connect:
         return cmd_connect(req, req_len, resp, consumed);
     case ID_DAP_Disconnect:
+        dap_protocol_queue_clear();
         s_active_port = DAP_PORT_DISABLED;
         dap_gpio_disable_all();
         resp[0] = ID_DAP_Disconnect;
@@ -705,6 +723,7 @@ void dap_protocol_init(void)
     s_tcfg.turnaround_cycles = 1U;
     dap_jtag_reset_config(&s_jcfg);
     s_transfer_abort = false;
+    dap_protocol_queue_clear();
     dap_gpio_init();
 }
 
@@ -712,6 +731,7 @@ void dap_protocol_disable_port(void)
 {
     s_active_port = DAP_PORT_DISABLED;
     s_transfer_abort = true;
+    dap_protocol_queue_clear();
     dap_gpio_disable_all();
 }
 
@@ -760,4 +780,46 @@ uint16_t dap_protocol_execute(const uint8_t *request, uint16_t request_len, uint
         }
     }
     return out;
+}
+
+bool dap_protocol_queue_push(const uint8_t *req, uint16_t req_len, uint8_t seq, uint8_t gen)
+{
+    if (!req || req_len == 0U || req_len > DAP_PACKET_SIZE) {
+        return false;
+    }
+    if (s_q_count > 0U && s_q_items[0].gen != gen) {
+        s_q_count = 0U;
+    }
+    if (s_q_count >= DAP_QUEUE_MAX_SLOTS) {
+        return false;
+    }
+    dap_queued_cmd_t *item = &s_q_items[s_q_count++];
+    item->len = req_len;
+    item->seq = seq;
+    item->gen = gen;
+    memcpy(item->data, req, req_len);
+    return true;
+}
+
+void dap_protocol_queue_flush(dap_queue_resp_cb_t cb, void *ctx)
+{
+    static uint8_t q_resp[DAP_PACKET_SIZE];
+    const uint8_t count = s_q_count;
+    for (uint8_t i = 0; i < count; i++) {
+        const uint16_t rlen = dap_protocol_execute(s_q_items[i].data, s_q_items[i].len, q_resp);
+        if (cb && rlen > 0U) {
+            cb(q_resp, rlen, s_q_items[i].seq, s_q_items[i].gen, ctx);
+        }
+    }
+    s_q_count = 0U;
+}
+
+void dap_protocol_queue_clear(void)
+{
+    s_q_count = 0U;
+}
+
+uint8_t dap_protocol_queue_count(void)
+{
+    return s_q_count;
 }

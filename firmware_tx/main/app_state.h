@@ -19,6 +19,7 @@ typedef struct {
     probe_mode_t mode;
     uint16_t dap_packet_size;
     bool dap_compat;
+    bool dap_fast_clk;
     app_dap_state_t dap_state;
     bool link_online;
     int8_t rssi;
@@ -32,9 +33,12 @@ typedef struct {
     bool switching_mode;
 } app_state_snapshot_t;
 
-void app_state_init(probe_mode_t mode, uint16_t pkt_size, bool compat, bool lcd_flipped);
+void app_state_init(probe_mode_t mode, uint16_t pkt_size, bool compat, bool dap_fast_clk, bool lcd_flipped);
 void app_state_get(app_state_snapshot_t *out);
 void app_state_set_dap_mode(uint16_t pkt_size, bool compat);
+void app_state_set_dap_fast_clk(bool fast_clk);
+void app_state_request_dap_clk_sync(bool fast_clk);
+void app_state_set_clk_sync_cb(void (*cb)(bool fast_clk));
 void app_state_set_dap_state(app_dap_state_t st);
 void app_state_set_link(bool online, int8_t rssi);
 void app_state_set_target(const probe_usb_target_info_t *info);

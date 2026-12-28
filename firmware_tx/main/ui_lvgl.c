@@ -39,6 +39,8 @@ static lv_obj_t *s_mode_label;
 static lv_obj_t *s_flip_btn;
 static lv_obj_t *s_pkt_btn;
 static lv_obj_t *s_pkt_label;
+static lv_obj_t *s_spd_btn;
+static lv_obj_t *s_spd_label;
 static lv_obj_t *s_state_box;
 static lv_obj_t *s_state_label;
 static lv_obj_t *s_isp_card;
@@ -199,6 +201,19 @@ static void on_pkt_clicked(lv_event_t *e)
     }
 }
 
+static void on_spd_clicked(lv_event_t *e)
+{
+    (void)e;
+    app_state_snapshot_t st;
+    app_state_get(&st);
+    const bool next = !st.dap_fast_clk;
+    app_state_set_dap_fast_clk(next);
+    (void)app_settings_save_dap_fast_clk(next);
+    app_state_request_dap_clk_sync(next);
+    toast_show(next ? "CLK: HIGH" : "CLK: LOW");
+    ESP_LOGI(TAG, "DAP clock mode -> %s", next ? "HIGH-SPEED" : "LOW-SPEED");
+}
+
 static void refresh_status_cb(lv_timer_t *t)
 {
     (void)t;
@@ -225,13 +240,24 @@ static void refresh_status_cb(lv_timer_t *t)
         style_card(s_mode_btn, 0x132A46, 0x38BDF8);
         lv_label_set_text(s_mode_label, "DAP / JTAG");
         lv_obj_set_hidden(s_pkt_btn, false);
+        lv_obj_set_hidden(s_spd_btn, false);
         lv_obj_set_hidden(s_state_box, false);
         lv_obj_set_hidden(s_isp_card, true);
 
         char pbuf[24];
-        snprintf(pbuf, sizeof(pbuf), st.dap_compat ? "PKT: %uB-C" : "PKT: %uB",
+        snprintf(pbuf, sizeof(pbuf), st.dap_compat ? "%uB-C" : "PKT %uB",
                  (unsigned)st.dap_packet_size);
         lv_label_set_text(s_pkt_label, pbuf);
+
+        if (st.dap_fast_clk) {
+            style_card(s_spd_btn, 0x10333B, 0x22D3EE);
+            lv_label_set_text(s_spd_label, "SPD: HI");
+            lv_obj_set_style_text_color(s_spd_label, lv_color_hex(0xA5F3FC), LV_PART_MAIN);
+        } else {
+            style_card(s_spd_btn, 0x332410, 0xF59E0B);
+            lv_label_set_text(s_spd_label, "SPD: LO");
+            lv_obj_set_style_text_color(s_spd_label, lv_color_hex(0xFDE68A), LV_PART_MAIN);
+        }
 
         if (st.dap_state == APP_DAP_STATE_ACTIVE) {
             style_card(s_state_box, 0x3B1618, 0xF87171);
@@ -250,6 +276,7 @@ static void refresh_status_cb(lv_timer_t *t)
         style_card(s_mode_btn, 0x2E1A47, 0xA855F7);
         lv_label_set_text(s_mode_label, "USB ISP");
         lv_obj_set_hidden(s_pkt_btn, true);
+        lv_obj_set_hidden(s_spd_btn, true);
         lv_obj_set_hidden(s_state_box, true);
         lv_obj_set_hidden(s_isp_card, false);
 
@@ -324,24 +351,37 @@ static void build_widgets(void)
     /* Row 2 (y=104..166, height 62px): DAP mode controls */
     s_pkt_btn = lv_button_create(scr);
     lv_obj_set_pos(s_pkt_btn, 8, 104);
-    lv_obj_set_size(s_pkt_btn, 206, 62);
+    lv_obj_set_size(s_pkt_btn, 120, 62);
     style_card(s_pkt_btn, 0x1E293B, 0x475569);
     style_btn_pressed(s_pkt_btn, 0x334155);
     lv_obj_add_event_cb(s_pkt_btn, on_pkt_clicked, LV_EVENT_CLICKED, NULL);
-    lv_obj_set_ext_click_area(s_pkt_btn, 6);
+    lv_obj_set_ext_click_area(s_pkt_btn, 4);
     s_pkt_label = lv_label_create(s_pkt_btn);
-    lv_label_set_text(s_pkt_label, "PKT: 1024B");
-    lv_obj_set_style_text_font(s_pkt_label, &lv_font_montserrat_20, LV_PART_MAIN);
+    lv_label_set_text(s_pkt_label, "PKT 1024B");
+    lv_obj_set_style_text_font(s_pkt_label, &lv_font_montserrat_16, LV_PART_MAIN);
     lv_obj_set_style_text_color(s_pkt_label, lv_color_hex(0xE2E8F0), LV_PART_MAIN);
     lv_obj_center(s_pkt_label);
 
+    s_spd_btn = lv_button_create(scr);
+    lv_obj_set_pos(s_spd_btn, 136, 104);
+    lv_obj_set_size(s_spd_btn, 94, 62);
+    style_card(s_spd_btn, 0x10333B, 0x22D3EE);
+    style_btn_pressed(s_spd_btn, 0x164E63);
+    lv_obj_add_event_cb(s_spd_btn, on_spd_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_set_ext_click_area(s_spd_btn, 4);
+    s_spd_label = lv_label_create(s_spd_btn);
+    lv_label_set_text(s_spd_label, "SPD: HI");
+    lv_obj_set_style_text_font(s_spd_label, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_spd_label, lv_color_hex(0xA5F3FC), LV_PART_MAIN);
+    lv_obj_center(s_spd_label);
+
     s_state_box = lv_obj_create(scr);
-    lv_obj_set_pos(s_state_box, 222, 104);
-    lv_obj_set_size(s_state_box, 90, 62);
+    lv_obj_set_pos(s_state_box, 238, 104);
+    lv_obj_set_size(s_state_box, 74, 62);
     style_card(s_state_box, 0x122D1D, 0x4ADE80);
     s_state_label = lv_label_create(s_state_box);
     lv_label_set_text(s_state_label, "READY");
-    lv_obj_set_style_text_font(s_state_label, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_state_label, &lv_font_montserrat_14, LV_PART_MAIN);
     lv_obj_center(s_state_label);
 
     /* Row 2 (y=104..166, width 304px): USB ISP mode telemetry card */

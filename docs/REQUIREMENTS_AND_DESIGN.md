@@ -344,7 +344,30 @@ esp32wirelessprobe/
 - **校验与链路统计**：6 个分区全部 `Hash of data verified`；RX 增量 `tx_ok +8161, rx_ok +10480, retry +1, fail 0, crc 0, dup +21`；TX 发送 `10,126,483 B` / 接收 `25,853 B`（零失败、零 CRC 错误）。等效原始平均写入速率 **`794.7 kbit/s`**（压缩线上 **`591.8 kbit/s`**）。
 - **启动验证**：硬复位后无线 `COM8`（`115200`）正常启动至 `esp32-s31-64mb login:`。
 
-### 7.12 待人工实机复测项
+### 7.12 STM32G474 双 TAP JTAG 实机验证与引擎加固（`main`，2026-12-28）
+- **接线（接收机 `H2` ↔ STM32G474）**：`TCK(IO38)→PA14`、`TDI(IO39)→PA15`、`TDO(IO40)→PB3`、`TMS(IO41)→PA13`、`TRST(IO42)→PB4`、`nRST(IO48)→NRST`、共地 `GND`。
+- **双 TAP 链识别（`scan_chain`）**：
+  - `0 stm32g4x.cpu`：IDCODE **`0x4ba00477`**（ARM Cortex-M4 DAP, `IR=4`）
+  - `1 stm32g4x.bs`：IDCODE **`0x16469041`**（STM32G4 Boundary Scan, `IR=5`）
+  - UID (`0x1FFF7590`)：`002e002d 4e315001 20353641`（与 SWD 一致）
+- **JTAG 引擎 4 项修复与优化**：
+  1. `firmware_rx/main/dap_jtag.c`：补齐 `dap_jtag_idcode()` 多器件链 `after_devs` bypass 移位，防止 TAP 卡在 `Shift-DR`。
+  2. `firmware_rx/main/dap_protocol.c`：新增 `is_pipelined_read()`，修复 ARM JTAG-DP 下 `DPACC` 与 `APACC` **均需 `DP_RDBUFF` / 流水线读**的问题。
+  3. `firmware_rx/main/dap_jtag.c`：`dap_jtag_transfer()` 遇到 `WAIT`/`ERROR` 立刻退出 `Shift-DR → Exit1-DR → Update-DR → Idle`，避免无效移位 32 位数据。
+  4. `firmware_rx/main/dap_jtag.c`：`jtag_cycle_fast()`、`dap_jtag_swj_sequence()`、`dap_jtag_sequence()`、`jtag_set_ir()`、`dap_jtag_transfer()` 移入 **`IRAM_ATTR`**，合并 Bank-1 `TMS/TDI/TCK` 寄存器写入（下降沿 1–2 次写替代 3 次），`dap_jtag_sequence()` 外提 `TMS` 并拆分为读写/只写两条无分支内循环。
+
+**OpenOCD `0.12.0` `transport select jtag`（`PKT=1024`, `64 KiB load/verify/dump`, 哈希 `409bc69b26687ed1`）：**
+
+| 版本与时钟 | 墙钟 | `load` | `verify` | `dump` | RX 帧数 (`tx_ok`) | `retry / fail / crc / dup` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **基线 `4000 kHz`** | `12.42 s` | `5562 ms` | `533 ms` | `5671 ms` | `2615` | `0 / 0 / 0 / 0` |
+| **优化后 `1000 kHz`** | `12.62 s` | `5685 ms` | `540 ms` | `5755 ms` | `2613` | `0 / 0 / 0 / 0` |
+| **优化后 `2000 kHz`** | **`12.20 s`** | **`5551 ms`** | **`511 ms`** | **`5478 ms`** | `2613` | `0 / 0 / 0 / 0` |
+| **优化后 `4000 kHz`** | `12.64 s` | `5651 ms` | `543 ms` | `5750 ms` | `2613` | `0 / 0 / 0 / 0` |
+
+> **瓶颈分析**：`1 MHz / 2 MHz / 4 MHz` 总耗时几乎恒定在 `~12.2–12.6 s` 且 `tx_ok=2613`（对比 SWD 的 **`319` 帧 / `2.42 s`**），说明 **OpenOCD JTAG 路径 95% 耗时受限于无线往返次数（`2613` 次小包 RPC）而非 GPIO bit-bang 速率**。后续若要大幅提速 JTAG，核心方向是提高 `DAP_PACKET_COUNT` 或在协议层合并多包 `ExecuteCommands` / 批量管线并发，而非继续压榨 TCK 翻转周期。
+
+### 7.13 待人工实机复测项
 - 目标板直连原生 `ESP-USB (303A:1001)`（无桥接芯片）及 CH340/FTDI 开发板的 `esptool` 无线烧录复测。
-- 目标板 JTAG 接口（`IO38..42`）连接实测。
+- RISC-V 目标（如 `ESP32-C6` / `ESP32-S31`）JTAG 联调。
 

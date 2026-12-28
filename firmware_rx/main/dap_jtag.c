@@ -3,21 +3,28 @@
 #include <string.h>
 
 #include "dap_gpio.h"
+#include "esp_attr.h"
 #include "esp_timer.h"
 
-static inline uint32_t jtag_cycle(uint32_t tms, uint32_t tdi)
+/* IRAM-resident merged Bank-1 GPIO JTAG clock helper.
+ * Drives TMS, TDI, and falling TCK in at most 2 register writes (1 when TMS=TDI=0),
+ * samples TDO after the low half-period, then drives TCK high. */
+static inline uint32_t jtag_cycle_fast(uint32_t tms, uint32_t tdi)
 {
-    dap_tms_write(tms);
-    dap_tdi_write(tdi);
-    dap_tck_clr();
+    const uint32_t set_m = (tms ? DAP_MASK_TMS : 0U) | (tdi ? DAP_MASK_TDI : 0U);
+    const uint32_t clr_m = DAP_MASK_TCK | (tms ? 0U : DAP_MASK_TMS) | (tdi ? 0U : DAP_MASK_TDI);
+    if (set_m != 0U) {
+        GPIO.out1_w1ts.val = set_m;
+    }
+    GPIO.out1_w1tc.val = clr_m;
     dap_delay_half_period();
-    const uint32_t tdo = dap_tdo_read();
-    dap_tck_set();
+    const uint32_t tdo = (GPIO.in1.val & DAP_MASK_TDO) ? 1U : 0U;
+    GPIO.out1_w1ts.val = DAP_MASK_TCK;
     dap_delay_half_period();
     return tdo;
 }
 
-static void jtag_set_ir(dap_jtag_config_t *jcfg, uint8_t ir)
+IRAM_ATTR static void jtag_set_ir(dap_jtag_config_t *jcfg, uint8_t ir)
 {
     if (jcfg->count == 0U || jcfg->index >= jcfg->count) {
         return;
@@ -30,31 +37,31 @@ static void jtag_set_ir(dap_jtag_config_t *jcfg, uint8_t ir)
     }
 
     /* Enter Shift-IR from Run-Test/Idle: TMS 1,1,0,0 */
-    jtag_cycle(1U, 1U);
-    jtag_cycle(1U, 1U);
-    jtag_cycle(0U, 1U);
-    jtag_cycle(0U, 1U);
+    jtag_cycle_fast(1U, 1U);
+    jtag_cycle_fast(1U, 1U);
+    jtag_cycle_fast(0U, 1U);
+    jtag_cycle_fast(0U, 1U);
 
     /* Bypass bits before target device */
     for (uint16_t i = 0; i < ir_before; i++) {
-        jtag_cycle(0U, 1U);
+        jtag_cycle_fast(0U, 1U);
     }
 
     /* Target device IR */
     for (uint8_t i = 0; i < ir_len; i++) {
         const uint32_t last = ((i + 1U == ir_len) && (ir_after == 0U)) ? 1U : 0U;
-        jtag_cycle(last, (ir >> i) & 1U);
+        jtag_cycle_fast(last, (ir >> i) & 1U);
     }
 
     /* Bypass bits after target device */
     for (uint16_t i = 0; i < ir_after; i++) {
         const uint32_t last = (i + 1U == ir_after) ? 1U : 0U;
-        jtag_cycle(last, 1U);
+        jtag_cycle_fast(last, 1U);
     }
 
     /* Update-IR -> Run-Test/Idle: TMS 1,0 */
-    jtag_cycle(1U, 1U);
-    jtag_cycle(0U, 1U);
+    jtag_cycle_fast(1U, 1U);
+    jtag_cycle_fast(0U, 1U);
     jcfg->cur_ir = ir;
 }
 
@@ -89,11 +96,13 @@ void dap_jtag_configure(dap_jtag_config_t *jcfg, uint8_t count, const uint8_t *i
     }
 }
 
-void dap_jtag_swj_sequence(uint32_t bit_count, const uint8_t *data)
+IRAM_ATTR void dap_jtag_swj_sequence(uint32_t bit_count, const uint8_t *data)
 {
     if (bit_count == 0U) {
         bit_count = 256U;
     }
+    /* Keep TDI high throughout SWJ sequences; toggle only TMS and TCK */
+    GPIO.out1_w1ts.val = DAP_MASK_TDI;
     uint32_t bits_left = 0;
     uint32_t val = 0;
     while (bit_count-- > 0U) {
@@ -101,36 +110,78 @@ void dap_jtag_swj_sequence(uint32_t bit_count, const uint8_t *data)
             val = *data++;
             bits_left = 8U;
         }
-        jtag_cycle(val & 1U, 1U);
+        if (val & 1U) {
+            GPIO.out1_w1ts.val = DAP_MASK_TMS;
+            GPIO.out1_w1tc.val = DAP_MASK_TCK;
+        } else {
+            GPIO.out1_w1tc.val = (DAP_MASK_TMS | DAP_MASK_TCK);
+        }
+        dap_delay_half_period();
+        GPIO.out1_w1ts.val = DAP_MASK_TCK;
+        dap_delay_half_period();
         val >>= 1;
         bits_left--;
     }
 }
 
-void dap_jtag_sequence(uint8_t info, const uint8_t *tdi, uint8_t *tdo)
+/* Hot path for OpenOCD (both ARM JTAG and RISC-V/ESP32 JTAG).
+ * Sets TMS once outside the loop, then dispatches into branch-free
+ * capture vs write-only inner loops with merged TDI+TCK falling edges. */
+IRAM_ATTR void dap_jtag_sequence(uint8_t info, const uint8_t *tdi, uint8_t *tdo)
 {
     uint32_t count = info & JTAG_SEQUENCE_TCK;
     if (count == 0U) {
         count = 64U;
     }
-    const uint32_t tms = (info & JTAG_SEQUENCE_TMS) ? 1U : 0U;
     const bool capture = (info & JTAG_SEQUENCE_TDO) != 0U;
 
-    while (count > 0U) {
-        const uint32_t n = (count > 8U) ? 8U : count;
-        uint32_t out_byte = *tdi++;
-        uint32_t in_byte = 0;
-        for (uint32_t i = 0; i < n; i++) {
-            const uint32_t bit = jtag_cycle(tms, out_byte & 1U);
-            if (capture) {
-                in_byte |= (bit << i);
+    if (info & JTAG_SEQUENCE_TMS) {
+        GPIO.out1_w1ts.val = DAP_MASK_TMS;
+    } else {
+        GPIO.out1_w1tc.val = DAP_MASK_TMS;
+    }
+
+    if (capture && tdo) {
+        while (count > 0U) {
+            const uint32_t n = (count > 8U) ? 8U : count;
+            uint32_t out_byte = *tdi++;
+            uint32_t in_byte = 0;
+            for (uint32_t i = 0; i < n; i++) {
+                if (out_byte & 1U) {
+                    GPIO.out1_w1ts.val = DAP_MASK_TDI;
+                    GPIO.out1_w1tc.val = DAP_MASK_TCK;
+                } else {
+                    GPIO.out1_w1tc.val = (DAP_MASK_TDI | DAP_MASK_TCK);
+                }
+                dap_delay_half_period();
+                if (GPIO.in1.val & DAP_MASK_TDO) {
+                    in_byte |= (1U << i);
+                }
+                GPIO.out1_w1ts.val = DAP_MASK_TCK;
+                dap_delay_half_period();
+                out_byte >>= 1;
             }
-            out_byte >>= 1;
-        }
-        if (capture && tdo) {
             *tdo++ = (uint8_t)in_byte;
+            count -= n;
         }
-        count -= n;
+    } else {
+        while (count > 0U) {
+            const uint32_t n = (count > 8U) ? 8U : count;
+            uint32_t out_byte = *tdi++;
+            for (uint32_t i = 0; i < n; i++) {
+                if (out_byte & 1U) {
+                    GPIO.out1_w1ts.val = DAP_MASK_TDI;
+                    GPIO.out1_w1tc.val = DAP_MASK_TCK;
+                } else {
+                    GPIO.out1_w1tc.val = (DAP_MASK_TDI | DAP_MASK_TCK);
+                }
+                dap_delay_half_period();
+                GPIO.out1_w1ts.val = DAP_MASK_TCK;
+                dap_delay_half_period();
+                out_byte >>= 1;
+            }
+            count -= n;
+        }
     }
 }
 
@@ -143,30 +194,36 @@ uint32_t dap_jtag_idcode(dap_jtag_config_t *jcfg, uint8_t index)
     jtag_set_ir(jcfg, JTAG_DP_IR_IDCODE);
 
     /* Enter Shift-DR from Run-Test/Idle: TMS 1,0,0 */
-    jtag_cycle(1U, 0U);
-    jtag_cycle(0U, 0U);
-    jtag_cycle(0U, 0U);
+    jtag_cycle_fast(1U, 0U);
+    jtag_cycle_fast(0U, 0U);
+    jtag_cycle_fast(0U, 0U);
 
     /* Bypass devices before target */
     for (uint8_t i = 0; i < index; i++) {
-        jtag_cycle(0U, 0U);
+        jtag_cycle_fast(0U, 0U);
     }
 
     uint32_t idcode = 0;
     const uint8_t after_devs = (uint8_t)(jcfg->count - index - 1U);
     for (uint32_t i = 0; i < 32U; i++) {
         const uint32_t last = ((i == 31U) && (after_devs == 0U)) ? 1U : 0U;
-        idcode |= (jtag_cycle(last, 0U) << i);
+        idcode |= (jtag_cycle_fast(last, 0U) << i);
+    }
+
+    /* Multi-TAP fix: shift remaining bypass bits before exiting Shift-DR */
+    for (uint8_t i = 0; i < after_devs; i++) {
+        const uint32_t last = (i + 1U == after_devs) ? 1U : 0U;
+        jtag_cycle_fast(last, 0U);
     }
 
     /* Update-DR -> Run-Test/Idle: TMS 1,0 */
-    jtag_cycle(1U, 0U);
-    jtag_cycle(0U, 0U);
+    jtag_cycle_fast(1U, 0U);
+    jtag_cycle_fast(0U, 0U);
     return idcode;
 }
 
-uint8_t dap_jtag_transfer(dap_jtag_config_t *jcfg, uint8_t request, uint32_t *data,
-                          const dap_transfer_config_t *tcfg, uint32_t *timestamp)
+IRAM_ATTR uint8_t dap_jtag_transfer(dap_jtag_config_t *jcfg, uint8_t request, uint32_t *data,
+                                    const dap_transfer_config_t *tcfg, uint32_t *timestamp)
 {
     if (jcfg->count == 0U || jcfg->index >= jcfg->count) {
         return DAP_TRANSFER_ERROR;
@@ -178,13 +235,13 @@ uint8_t dap_jtag_transfer(dap_jtag_config_t *jcfg, uint8_t request, uint32_t *da
     }
 
     /* Enter Shift-DR: TMS 1,0,0 */
-    jtag_cycle(1U, 0U);
-    jtag_cycle(0U, 0U);
-    jtag_cycle(0U, 0U);
+    jtag_cycle_fast(1U, 0U);
+    jtag_cycle_fast(0U, 0U);
+    jtag_cycle_fast(0U, 0U);
 
     /* Bypass before target */
     for (uint8_t i = 0; i < jcfg->index; i++) {
-        jtag_cycle(0U, 0U);
+        jtag_cycle_fast(0U, 0U);
     }
 
     /* 3-bit header: RnW, A2, A3 */
@@ -193,7 +250,7 @@ uint8_t dap_jtag_transfer(dap_jtag_config_t *jcfg, uint8_t request, uint32_t *da
                          ((request & DAP_TRANSFER_A3) ? 4U : 0U);
     uint32_t ack = 0;
     for (uint32_t i = 0; i < 3U; i++) {
-        ack |= jtag_cycle(0U, (hdr >> i) & 1U) << i;
+        ack |= jtag_cycle_fast(0U, (hdr >> i) & 1U) << i;
     }
 
     /* Map JTAG ACK (0x02=OK/FAULT, 0x01=WAIT) to CMSIS-DAP transfer ACK */
@@ -206,36 +263,41 @@ uint8_t dap_jtag_transfer(dap_jtag_config_t *jcfg, uint8_t request, uint32_t *da
         dap_ack = DAP_TRANSFER_ERROR;
     }
 
+    /* On WAIT/ERROR, exit Shift-DR immediately (Exit1-DR -> Update-DR -> Idle)
+     * instead of clocking 32 data bits and polluting pending writes. */
+    if (dap_ack != DAP_TRANSFER_OK) {
+        jtag_cycle_fast(1U, 0U);
+        jtag_cycle_fast(1U, 0U);
+        jtag_cycle_fast(0U, 0U);
+        return dap_ack;
+    }
+
     const uint8_t after_devs = (uint8_t)(jcfg->count - jcfg->index - 1U);
     uint32_t tx_val = data ? *data : 0U;
     uint32_t rx_val = 0U;
 
     for (uint32_t i = 0; i < 32U; i++) {
         const uint32_t last = ((i == 31U) && (after_devs == 0U)) ? 1U : 0U;
-        rx_val |= jtag_cycle(last, (tx_val >> i) & 1U) << i;
+        rx_val |= jtag_cycle_fast(last, (tx_val >> i) & 1U) << i;
     }
 
-    if (after_devs > 0U) {
-        for (uint8_t i = 0; i < after_devs; i++) {
-            const uint32_t last = (i + 1U == after_devs) ? 1U : 0U;
-            jtag_cycle(last, 0U);
-        }
+    for (uint8_t i = 0; i < after_devs; i++) {
+        const uint32_t last = (i + 1U == after_devs) ? 1U : 0U;
+        jtag_cycle_fast(last, 0U);
     }
 
     /* Update-DR -> Run-Test/Idle: TMS 1,0 */
-    jtag_cycle(1U, 0U);
-    jtag_cycle(0U, 0U);
+    jtag_cycle_fast(1U, 0U);
+    jtag_cycle_fast(0U, 0U);
 
-    if (dap_ack == DAP_TRANSFER_OK) {
-        if ((request & DAP_TRANSFER_RnW) && data) {
-            *data = rx_val;
-        }
-        if (timestamp) {
-            *timestamp = (uint32_t)esp_timer_get_time();
-        }
-        for (uint32_t i = 0; i < tcfg->idle_cycles; i++) {
-            jtag_cycle(0U, 0U);
-        }
+    if ((request & DAP_TRANSFER_RnW) && data) {
+        *data = rx_val;
+    }
+    if (timestamp) {
+        *timestamp = (uint32_t)esp_timer_get_time();
+    }
+    for (uint32_t i = 0; i < tcfg->idle_cycles; i++) {
+        jtag_cycle_fast(0U, 0U);
     }
 
     return dap_ack;
@@ -249,29 +311,29 @@ void dap_jtag_write_abort(dap_jtag_config_t *jcfg, uint32_t value)
     jtag_set_ir(jcfg, JTAG_DP_IR_ABORT);
 
     /* Shift-DR */
-    jtag_cycle(1U, 0U);
-    jtag_cycle(0U, 0U);
-    jtag_cycle(0U, 0U);
+    jtag_cycle_fast(1U, 0U);
+    jtag_cycle_fast(0U, 0U);
+    jtag_cycle_fast(0U, 0U);
 
     for (uint8_t i = 0; i < jcfg->index; i++) {
-        jtag_cycle(0U, 0U);
+        jtag_cycle_fast(0U, 0U);
     }
 
     /* 3 zero status bits */
-    jtag_cycle(0U, 0U);
-    jtag_cycle(0U, 0U);
-    jtag_cycle(0U, 0U);
+    jtag_cycle_fast(0U, 0U);
+    jtag_cycle_fast(0U, 0U);
+    jtag_cycle_fast(0U, 0U);
 
     const uint8_t after_devs = (uint8_t)(jcfg->count - jcfg->index - 1U);
     for (uint32_t i = 0; i < 32U; i++) {
         const uint32_t last = ((i == 31U) && (after_devs == 0U)) ? 1U : 0U;
-        jtag_cycle(last, (value >> i) & 1U);
+        jtag_cycle_fast(last, (value >> i) & 1U);
     }
     for (uint8_t i = 0; i < after_devs; i++) {
         const uint32_t last = (i + 1U == after_devs) ? 1U : 0U;
-        jtag_cycle(last, 0U);
+        jtag_cycle_fast(last, 0U);
     }
 
-    jtag_cycle(1U, 0U);
-    jtag_cycle(0U, 0U);
+    jtag_cycle_fast(1U, 0U);
+    jtag_cycle_fast(0U, 0U);
 }

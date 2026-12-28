@@ -69,10 +69,16 @@ static uint8_t transfer_retry(uint8_t req_val, uint32_t *data, uint32_t *timesta
     return ack;
 }
 
+/* ARM SWD pipelines only AP reads; ARM JTAG-DP pipelines BOTH DPACC and APACC reads. */
+static inline bool is_pipelined_read(uint8_t req_val)
+{
+    return (req_val & DAP_TRANSFER_APnDP) || (s_active_port == DAP_PORT_JTAG);
+}
+
 static uint8_t read_register(uint8_t req_val, uint32_t *data, uint32_t *timestamp)
 {
     uint8_t ack = transfer_retry(req_val, data, timestamp);
-    if ((ack == DAP_TRANSFER_OK) && (req_val & DAP_TRANSFER_APnDP)) {
+    if ((ack == DAP_TRANSFER_OK) && is_pipelined_read(req_val)) {
         ack = transfer_retry((uint8_t)(DP_RDBUFF | DAP_TRANSFER_RnW), data, timestamp);
     }
     return ack;
@@ -393,14 +399,16 @@ static uint16_t cmd_transfer(const uint8_t *req, uint16_t req_len, uint8_t *resp
                 if ((ack == DAP_TRANSFER_OK) && ((data & s_tcfg.match_mask) != match_val)) {
                     ack |= DAP_TRANSFER_MISMATCH;
                 }
-            } else if ((rv & DAP_TRANSFER_APnDP) && !(rv & DAP_TRANSFER_TIMESTAMP) &&
+            } else if (is_pipelined_read(rv) && !(rv & DAP_TRANSFER_TIMESTAMP) &&
                        req_cnt > 0U && in < req_len && (out + 8U) <= DAP_PACKET_SIZE &&
-                       ((req[in] & (DAP_TRANSFER_RnW | DAP_TRANSFER_APnDP)) == (DAP_TRANSFER_RnW | DAP_TRANSFER_APnDP)) &&
+                       ((req[in] & DAP_TRANSFER_RnW) != 0U) &&
+                       is_pipelined_read(req[in]) &&
                        !(req[in] & (DAP_TRANSFER_MATCH_VALUE | DAP_TRANSFER_TIMESTAMP))) {
-                /* Pipeline consecutive normal AP reads (N+1 bus transfers instead of 2N).
-                 * ARM ADIv5 returns the result of the previous AP read on each subsequent
-                 * AP read, finished by a final DP_RDBUFF read. Require (out + 8U) bytes
-                 * free so both the current word and trailing RDBUFF word fit cleanly. */
+                /* Pipeline consecutive normal AP reads (and DPACC reads on JTAG-DP),
+                 * yielding N+1 bus transfers instead of 2N. ARM ADIv5 returns the result
+                 * of the previous pipelined read on each subsequent read, finished by
+                 * a final DP_RDBUFF read. Require (out + 8U) bytes free so both the
+                 * current word and trailing RDBUFF word fit cleanly. */
                 ack = transfer_retry(rv, &data, &ts);
                 if (ack != DAP_TRANSFER_OK) {
                     resp_val = ack;
@@ -409,7 +417,8 @@ static uint16_t cmd_transfer(const uint8_t *req, uint16_t req_len, uint8_t *resp
                 }
                 while (req_cnt > 0U && !s_transfer_abort && in < req_len && (out + 8U) <= DAP_PACKET_SIZE) {
                     const uint8_t cur_rv = req[in];
-                    if (((cur_rv & (DAP_TRANSFER_RnW | DAP_TRANSFER_APnDP)) != (DAP_TRANSFER_RnW | DAP_TRANSFER_APnDP)) ||
+                    if (((cur_rv & DAP_TRANSFER_RnW) == 0U) ||
+                        !is_pipelined_read(cur_rv) ||
                         (cur_rv & (DAP_TRANSFER_MATCH_VALUE | DAP_TRANSFER_TIMESTAMP))) {
                         break;
                     }
@@ -504,9 +513,10 @@ static uint16_t cmd_transfer_block(const uint8_t *req, uint16_t req_len, uint8_t
         return 4U;
     }
 
-    if ((rv & DAP_TRANSFER_RnW) && (rv & DAP_TRANSFER_APnDP)) {
-        /* Pipelined AP block read: post read #0 (discards stale RDBUFF), then issue
-         * N-1 AP reads yielding words 0..N-2, followed by one DP_RDBUFF for word N-1. */
+    if ((rv & DAP_TRANSFER_RnW) && is_pipelined_read(rv)) {
+        /* Pipelined block read (AP on SWD, DP/AP on JTAG-DP): post read #0
+         * (discards stale RDBUFF), then issue N-1 reads yielding words 0..N-2,
+         * followed by one DP_RDBUFF for word N-1. */
         const uint16_t max_words = (DAP_PACKET_SIZE > out) ? (uint16_t)((DAP_PACKET_SIZE - out) / 4U) : 0U;
         const uint16_t count = (req_cnt < max_words) ? req_cnt : max_words;
         if (count > 0U && !s_transfer_abort) {

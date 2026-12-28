@@ -678,6 +678,18 @@ esp_err_t wl_init(wl_role_t role, const wl_callbacks_t *cbs)
     s_cdc_tx_session_synced = false;
     s_cdc_win_count = 0U;
 
+    /* ==========================================================================
+     *  [IMPORTANT / 烧录前必改] ESP-NOW 对端 MAC 地址配对
+     * ==========================================================================
+     *  TX 会把 s_peer_mac 设为 CONFIG_WL_RX_STA_MAC，RX 会设为 CONFIG_WL_TX_STA_MAC。
+     *  请勿直接在这里硬编码，请通过以下任一方式修改为两块 ESP32-S3 的真实 STA MAC：
+     *    - 修改 components/wireless_link/Kconfig 中的 WL_TX_STA_MAC / WL_RX_STA_MAC
+     *      （若已有 sdkconfig，修改后需删除 sdkconfig 或重新 menuconfig 才会生效）
+     *    - 或分别在 firmware_tx / firmware_rx 下执行：
+     *      idf.py menuconfig -> Wireless Probe Link Configuration
+     *  获取方法：esptool --chip esp32s3 -p <PORT> read-mac
+     *            或上电查看 UART0 启动日志中的 `local=XX:XX:XX:XX:XX:XX`。
+     * ========================================================================== */
     const char *peer_str = (role == WL_ROLE_TRANSMITTER) ? CONFIG_WL_RX_STA_MAC : CONFIG_WL_TX_STA_MAC;
     if (!parse_mac_str(peer_str, s_peer_mac) || !mac_valid(s_peer_mac)) {
         ESP_LOGE(TAG, "Invalid peer MAC config: %s", peer_str);

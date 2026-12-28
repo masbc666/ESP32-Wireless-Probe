@@ -1,3 +1,20 @@
+# ==============================================================================
+#  [IMPORTANT / 烧录前必改] ESP-NOW 点对点 MAC 地址配对配置
+# ==============================================================================
+#  本工程通过静态 STA MAC 地址完成发射机 (TX) 与接收机 (RX) 一对一配对。
+#  复刻或更换开发板时，请务必将下方两个默认 MAC 替换为你自己两块板子的真实 MAC！
+#
+#  获取 MAC 的方法（任选其一）：
+#    1. 命令行读取：esptool --chip esp32s3 -p <PORT> read-mac
+#    2. 串口启动日志（115200）：查看 `ESP-NOW v... ready ... local=XX:XX:XX:XX:XX:XX`
+#
+#  修改方式（任选其一）：
+#    1. 直接修改下方 `default` 字符串（若已生成 `sdkconfig`，需删除旧 `sdkconfig` 后重编译）
+#    2. 在 firmware_tx 和 firmware_rx 目录下分别运行：
+#       idf.py menuconfig -> Wireless Probe Link Configuration
+#
+#  注意：发射机与接收机必须填写【完全相同的一组】TX/RX MAC 与相同的 Wi-Fi 信道。
+# ==============================================================================
 menu "Wireless Probe Link Configuration"
 
     config WL_ESPNOW_CHANNEL

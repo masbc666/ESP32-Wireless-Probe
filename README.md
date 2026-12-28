@@ -1,13 +1,16 @@
 # ESP32-S3 Wireless Probe
 
-基于两块 ESP32-S3（8MB Embedded Flash，无 PSRAM）与 **ESP-IDF 6.1.1** 的无线烧录调试工具。
+基于两块 **ESP32-S3（8MB Embedded Flash，无 PSRAM）** 与 **ESP-IDF 6.1.1** 的无线烧录调试工具。
 
-## 功能
+## 功能特性
 
-- **CMSIS-DAP v2 SWD / JTAG**：兼容 OpenOCD / Keil / pyOCD，支持 `64B / 256B / 1024B` 与 Compat 模式，物理分离引脚，零拷贝 `W=4` 流水线与 `IRAM_ATTR` 快速 Bank-1 GPIO。
-- **USB ISP 串口透传**：接收端 USB Host 支持 CDC-ACM / CH34x / CP210x / FTDI / HUB（自动忽略非串口设备并按优先级选口），透传数据、波特率与 DTR/RTS 控制信号。
-- **高速抗干扰无线链路**：ESP-NOW v2（`1440B` MTU），5 档自适应速率（最高 **`HT20 MCS7-72.2M`**），CDC `W=4` 滑动窗口 + 动态 RTO/拥塞降窗。
-- **本地触控切换**：发射机 ST7789 (320×172) + CST816D + LVGL 9.6.0，大按键一键切换互斥模式：
+- **CMSIS-DAP v2 SWD / JTAG**：兼容 OpenOCD / Keil / pyOCD，SWD 与 JTAG 引脚物理分离，支持在屏幕一键切换工作包长与时钟模式：
+  - **64B 分片合包模式（`64B / 256B / 1024B`）**：USB Full-Speed 单包上限为 `64 B`。开启大包模式后，发射机会自动将多个 `64 B` 分片合并为完整的 `256 B / 1024 B` CMSIS-DAP 命令包后再无线转发，大幅减少通信往返次数、提升烧录速度。
+  - **Compat 兼容模式（`256B-C / 1024B-C`）**：面向部分不按实际命令长度截断、而是把 USB 包补零填充到整包长度或非紧凑拆包发送的上位机软件，通过短延迟合并与边界识别确保命令完整解析。
+  - **高 / 低速时钟开关（`SPD: HI / LO`）**：`HI`（默认）在 `≥ 4 MHz` 时启用极致翻转速度；`LO` 严格限制实际输出频率不超过上位机请求值，适合长杜邦线或边沿敏感芯片。
+- **USB ISP 串口透传**：接收端 USB Host 支持 `CDC-ACM / CH34x / CP210x / FTDI / USB HUB`（自动忽略非串口设备并按优先级选口），同步透传串口数据、波特率与 `DTR / RTS` 自动下载控制信号。
+- **高速抗干扰无线链路**：基于 ESP-NOW v2（`1440 B` MTU），支持发射端与接收端双向 5 档 PHY 速率自适应调整（最高 **`HT20 MCS7-72.2M`**，弱信号/强干扰下自动降档保通），CDC 支持 `W=4` 滑动窗口与动态退避。
+- **本地触控切换**：发射机采用 **鱼鹰光电 1.47" IPS `172×320` 触控屏幕（BTB 接口版本，ST7789 + CST816D）** + **LVGL 9.6.0**，大按键一键切换互斥模式（设置自动保存到 NVS）：
   - `DAP/JTAG`：`0x0D28:0x0204`（WinUSB）
   - `USB ISP`：`0x303A:0x8301`（CDC-ACM，Windows 原生 `usbser.sys`）
 
@@ -17,12 +20,62 @@
 ├── components/
 │   ├── board_config/      # 引脚定义与共享类型
 │   ├── dap_common/        # CMSIS-DAP v2 常量与包长解析
-│   └── wireless_link/     # ESP-NOW v2 多通道协议栈
+│   └── wireless_link/     # ESP-NOW v2 多通道协议栈与配对 Kconfig
 ├── firmware_tx/           # 发射机 (CherryUSB + LCD/Touch + LVGL 9.6)
 ├── firmware_rx/           # 接收机 (SWD/JTAG 引擎 + USB Host 透传)
-├── hardware/              # 原理图 PDF、Layout 与实物照
-├── docs/                  # 架构设计与测试基准报告
-└── tools/                 # idf61.ps1、CDC 回归脚本、espnow_jammer
+├── hardware/              # 原理图 PDF 与 Layout
+└── docs/                  # 架构设计与测试基准报告
+```
+
+## 烧录前必做：配置配对 MAC 地址
+
+本工程使用两块 ESP32-S3 的 **Wi-Fi STA MAC 地址**进行静态一对一配对，**复刻或更换开发板时必须先修改 MAC 地址再编译烧录**，否则发射机与接收机无法互通。
+
+1. **读取两块开发板的 STA MAC**（任选一种方式）：
+   - 使用 `esptool` 读取：`esptool --chip esp32s3 -p <PORT> read-mac`
+   - 或先烧录一次后查看 UART0（`115200`）启动日志中的 `local=XX:XX:XX:XX:XX:XX`
+2. **填写配对 MAC 与信道**（任选一种方式，详见 [components/wireless_link/Kconfig](components/wireless_link/Kconfig) 顶部大段注释）：
+   - **推荐（`menuconfig`）**：分别在 `firmware_tx` 和 `firmware_rx` 目录执行 `idf.py menuconfig`，进入 `Wireless Probe Link Configuration`，填入：
+     - `WL_TX_STA_MAC`：发射机（TX）的 Wi-Fi STA MAC
+     - `WL_RX_STA_MAC`：接收机（RX）的 Wi-Fi STA MAC
+     - `WL_ESPNOW_CHANNEL`：固定 Wi-Fi 信道（默认 `6`，两端必须一致）
+   - **直接改默认值**：编辑 [components/wireless_link/Kconfig](components/wireless_link/Kconfig) 中 `WL_TX_STA_MAC` / `WL_RX_STA_MAC` 的 `default` 值（若目录中已存在旧 `sdkconfig`，需删除旧 `sdkconfig` 后重新编译才会生效）。
+
+> 两端固件必须使用**完全相同的一组** TX/RX MAC 与相同的 `WL_ESPNOW_CHANNEL`；相关加载代码位于 [components/wireless_link/wireless_link.c](components/wireless_link/wireless_link.c)（搜 `[IMPORTANT / 烧录前必改]` 即可定位）。
+
+## 环境依赖与构建
+
+### 1. 基础环境
+- **ESP-IDF `6.1.1`**（目标芯片 `esp32s3`，Flash 配置 `8MB` Quad，关闭 PSRAM）
+- **组件依赖**（由 IDF Component Manager 根据 `idf_component.yml` **自动下载**，无需手动安装）：
+  - 发射机 `firmware_tx/main/idf_component.yml`：
+    - `cherry-embedded/cherryusb == 1.6.1`
+    - `lvgl/lvgl == 9.6.0`
+  - 接收机 `firmware_rx/main/idf_component.yml`：
+    - `espressif/usb ^1.6.1`
+    - `espressif/usb_host_cdc_acm ^2.4.1`
+    - `espressif/usb_host_ch34x_vcp ^2.2.1`
+    - `espressif/usb_host_cp210x_vcp ^2.2.0`
+    - `espressif/usb_host_ftdi_vcp ^2.1.1`
+
+### 2. 编译与烧录
+
+打开已激活 ESP-IDF `6.1.1` 环境的终端后，分别编译并烧录发射机与接收机（将 `<RX_PORT>` / `<TX_PORT>` 替换为你的实际串口，如 `COM5` / `/dev/ttyACM0`）：
+
+```bash
+# 接收机 (RX)
+cd firmware_rx
+idf.py set-target esp32s3
+idf.py menuconfig   # 检查并填写 TX/RX 配对 MAC
+idf.py build
+idf.py -p <RX_PORT> flash
+
+# 发射机 (TX)
+cd ../firmware_tx
+idf.py set-target esp32s3
+idf.py menuconfig   # 填写与接收机相同的 TX/RX 配对 MAC
+idf.py build
+idf.py -p <TX_PORT> flash
 ```
 
 ## 接收机 `H2` 接线
@@ -38,33 +91,20 @@
 | 12 | `nRST` (`IO48`) | `NRST` | `NRST` |
 | 3 / 9 / 13 | `GND` | `GND` | `GND` |
 
-## 构建与烧录
-
-```powershell
-# 编译（tools/idf61.ps1 自动加载 IDF 6.1.1、xtensa 与 riscv32 工具链）
-powershell -ExecutionPolicy Bypass -File tools/idf61.ps1 -C firmware_rx build
-powershell -ExecutionPolicy Bypass -File tools/idf61.ps1 -C firmware_tx build
-
-# 显式指定串口烧录（请勿混用默认端口）
-$py = "C:\Espressif\tools\python\v6.1.1\venv\Scripts\python.exe"
-& $py -m esptool --chip esp32s3 -p COM5 -b 460800 --before default-reset --after hard-reset write-flash --flash-mode dio --flash-freq 80m --flash-size 8MB 0x0 firmware_rx\build\bootloader\bootloader.bin 0x8000 firmware_rx\build\partition_table\partition-table.bin 0x10000 firmware_rx\build\wireless_probe_rx.bin --skip-flashed
-& $py -m esptool --chip esp32s3 -p COM6 -b 460800 --before default-reset --after hard-reset write-flash --flash-mode dio --flash-freq 80m --flash-size 8MB 0x0 firmware_tx\build\bootloader\bootloader.bin 0x8000 firmware_tx\build\partition_table\partition-table.bin 0x10000 firmware_tx\build\wireless_probe_tx.bin --skip-flashed
-```
-
 ## 快速使用
 
-```powershell
-# OpenOCD SWD / JTAG（STM32G474）
+```bash
+# OpenOCD SWD / JTAG（STM32G474 示例）
 openocd -f interface/cmsis-dap.cfg -c "transport select swd; adapter speed 4000" -f target/stm32g4x.cfg -c "init; halt; shutdown"
 openocd -f interface/cmsis-dap.cfg -c "transport select jtag; adapter speed 2000" -f target/stm32g4x.cfg -c "init; scan_chain; shutdown"
 
-# 无线串口烧录（假设发射机 CDC 枚举为 COM8）
-python -m esptool -p COM8 -b 1500000 chip-id
+# 无线串口烧录（将 <CDC_PORT> 替换为发射机枚举出的虚拟串口）
+python -m esptool -p <CDC_PORT> -b 1500000 chip-id
 ```
 
 **UART0 调试命令（`115200`）**：
-- TX (`COM6`)：`MODE DAP` | `MODE ISP` | `PKT 64|256|1024` | `FLIP` | `STATUS`
-- RX (`COM5`)：`LOOPBACK ON` | `LOOPBACK OFF` | `STATUS`
+- 发射机 (`TX`)：`MODE DAP` | `MODE ISP` | `PKT 64|256|1024` | `CLK HI|LO` | `FLIP` | `STATUS`
+- 接收机 (`RX`)：`LOOPBACK ON` | `LOOPBACK OFF` | `STATUS`
 
 ## 文档
 

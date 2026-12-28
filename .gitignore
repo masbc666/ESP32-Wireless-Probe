@@ -29,3 +29,6 @@ __pycache__/
 # Prevent accidental commit of local reference photos
 hardware/*.[jJ][pP][gG]
 hardware/*.[jJ][pP][eE][gG]
+
+# Local test scripts and utilities
+tools/

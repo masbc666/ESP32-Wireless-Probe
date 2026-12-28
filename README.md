@@ -104,15 +104,29 @@ openocd -f interface/cmsis-dap.cfg -c "transport select jtag; adapter speed 2000
 python -m esptool -p <CDC_PORT> -b 1500000 chip-id
 ```
 
-**UART0 调试命令（`115200`）**：
-- 发射机 (`TX`)：`MODE DAP` | `MODE ISP` | `PKT 64|256|1024` | `CLK HI|LO` | `FLIP` | `STATUS`
-- 接收机 (`RX`)：`LOOPBACK ON` | `LOOPBACK OFF` | `STATUS`
-
 ## 文档
 
 - 架构与队列/缓冲详解：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - 需求与引脚设计：[docs/REQUIREMENTS_AND_DESIGN.md](docs/REQUIREMENTS_AND_DESIGN.md)
 - 测试过程、修复记录与性能基准：[docs/BENCHMARKS_AND_TESTS.md](docs/BENCHMARKS_AND_TESTS.md)
+
+## 串口控制与自动化调试（UART0, `115200`）
+
+发射机与接收机均在板载 CH343P 调试串口（`UART_NUM_0`，`115200 bps`，`\r\n` 换行）内置了轻量命令行任务 `console_cmd_task()`，与屏幕触控共用同一套控制回调，方便脚本自动化切换模式或查看状态；不发送指令时完全静默，不影响主 USB OTG 透传与 DAP 通信。
+
+| 端 | 命令 | 作用 |
+| :---: | :--- | :--- |
+| TX | `MODE DAP` / `MODE ISP` | 切换至 `DAP/JTAG` 或 `USB ISP` 模式（保存 NVS、经 `CH_SYS` 通知接收机并重启重新枚举 USB） |
+| TX | `PKT 64` / `PKT 256` / `PKT 1024` | 设置并保存 DAP 包长（当前空闲时立即生效） |
+| TX | `CLK HI` / `CLK LO` | 切换高 / 低速时钟模式（保存 NVS 并通过 `CH_SYS` 实时同步至接收机） |
+| TX | `FLIP` | 翻转屏幕显示与触控坐标 180° |
+| TX | `STATUS` | 输出当前模式、时钟档位、`rate`、链路状态、RSSI 及目标串口统计 |
+| RX | `LOOPBACK ON` / `LOOPBACK OFF` | 无目标 USB 串口设备时开启 / 关闭软件回环（用于链路测试） |
+| RX | `STATUS` | 输出模式、时钟档位、`rate`、目标设备与 ESP-NOW 收发错误统计 |
+
+**实现位置与切换流程**：
+- 发射机：[firmware_tx/main/main.c](firmware_tx/main/main.c)（`console_cmd_task()`、`on_mode_switch_requested()`、`sys_task()`）——保存 NVS → `wl_sys_set_mode()` 等待接收机 ACK → 停止当前 USB 栈 → `esp_restart()` 重新枚举。
+- 接收机：[firmware_rx/main/main.c](firmware_rx/main/main.c)（`on_sys_mode()`、`heartbeat_task()`、`console_cmd_task()`）——收到模式变更或心跳同步后在调试引擎与 USB Host 透传之间互斥切换并清空缓冲。
 
 ## 许可证
 

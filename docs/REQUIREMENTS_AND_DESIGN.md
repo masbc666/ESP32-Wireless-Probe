@@ -2,7 +2,7 @@
 
 > 版本：`v3.3`（ESP-IDF 6.1.1 全量重写）  
 > 仓库：`e:\ESP32IDF\esp32wirelessprobe`  
-> 测试过程、修复记录与性能基准数据见 [BENCHMARKS_AND_TESTS.md](BENCHMARKS_AND_TESTS.md)。
+> 架构与队列/缓冲框图见 [ARCHITECTURE.md](ARCHITECTURE.md)；测试过程与性能基准见 [BENCHMARKS_AND_TESTS.md](BENCHMARKS_AND_TESTS.md)。
 
 ---
 

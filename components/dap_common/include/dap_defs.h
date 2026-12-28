@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DAP_FW_VERSION              "3.0.0-wp"
+#define DAP_FW_VERSION              "3.3.0-wp"
 #define DAP_VENDOR_NAME             "ESPWirelessProbe"
 #define DAP_PRODUCT_NAME            "ESP32S3 Wireless DAP"
 

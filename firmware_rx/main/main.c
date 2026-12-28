@@ -129,7 +129,7 @@ static void heartbeat_task(void *arg)
 
 void app_main(void)
 {
-    ESP_LOGI(TAG, "=== ESP32-S3 Wireless Probe Receiver v3.2 (IDF 6.1.1) ===");
+    ESP_LOGI(TAG, "=== ESP32-S3 Wireless Probe Receiver v3.3 (IDF 6.1.1) ===");
 
     dap_protocol_init();
 

@@ -22,8 +22,6 @@ static const char *TAG = "wl";
 #define WL_ONLINE_TIMEOUT_US      3500000LL
 #define WL_DAP_RESP_RETRY_MS      220U
 #define WL_DAP_RETRY_MAX          12U
-#define WL_CDC_ACK_TIMEOUT_MS     60U
-#define WL_CDC_RTO_MS             60U
 #define WL_CDC_RTO_MAX_MS         380U
 #define WL_CDC_WIN_SIZE           4U
 #define WL_CDC_RETRY_MAX          24U

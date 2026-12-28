@@ -48,7 +48,7 @@
 **触摸/显示优化**：
 - I80 写时钟 `20 MHz`，使用 `esp_lcd_i80_alloc_draw_buffer` 分配 DMA 对齐内部缓冲；LVGL 9.6.0 通过 `flush_wait_cb` 二进制信号量（由 `on_color_trans_done` ISR 释放，ISR 内零日志）消除忙等。
 - CST816D 恢复实机验证的复位时序（`高 200ms → 低 10ms → 高 200ms`），独立触摸任务响应 `INT` 上升沿中断并读取 `0x02` 起 7 字节（I2C 超时 `100 ms`，释放超时 `180 ms`）。
-- 校准坐标映射与原工程一致：未翻转 `sx = 319 - ry`、`sy = 171 - rx`；180° 翻转时 `ux = 319 - sx`、`uy = 171 - sy`。
+- 校准坐标映射与 ST7789 MADCTL 方向一致：未翻转（`swap_xy=1, mirror_x=0, mirror_y=1`）为 `sx = 319 - ry`、`sy = rx`；180° 翻转（`swap_xy=1, mirror_x=1, mirror_y=0`）时 `ux = 319 - sx`、`uy = 171 - sy`。
 
 ### 2.2 接收机引脚表（依据 `hardware/接收机SCH_Schematic2_2026-12-28.pdf`）
 

@@ -149,11 +149,11 @@ void touch_cst816d_read(int16_t *x, int16_t *y, bool *pressed, bool lcd_flipped)
         return;
     }
 
-    /* Verified calibrated mapping (ESPWirelessProbe/probe_transmitter/main/ui.c):
-     *   Unflipped: dx = (320 - 1) - ry, dy = (172 - 1) - rx
-     *   Flipped:   180-deg mirror of unflipped result */
+    /* Calibrated mapping matching ST7789 MADCTL (display_i80_set_flipped):
+     *   Unflipped (swap_xy=1, mirror_x=0, mirror_y=1): sx = (320 - 1) - ry, sy = rx
+     *   Flipped   (swap_xy=1, mirror_x=1, mirror_y=0): ux = 319 - sx,       uy = 171 - sy */
     int16_t sx = (int16_t)(TX_LCD_NATIVE_H - 1) - (int16_t)ry;
-    int16_t sy = (int16_t)(TX_LCD_NATIVE_W - 1) - (int16_t)rx;
+    int16_t sy = (int16_t)rx;
     int16_t ux = lcd_flipped ? ((int16_t)(TX_LCD_H_RES - 1) - sx) : sx;
     int16_t uy = lcd_flipped ? ((int16_t)(TX_LCD_V_RES - 1) - sy) : sy;
 

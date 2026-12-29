@@ -222,6 +222,21 @@ RX 累计 `tx_ok=8047 retry=0 fail=0 rx_ok=7974 crc=0 dup=0`。
 - 零插拔连续切换 `ESP32-S3 JTAG (4MHz) → STM32G474 SWD (4MHz)` 全部一次性通过，累计 `fail=0, crc=0`。
 - *踩坑备注*：`openocd-esp32` 的 `program_esp` 必须在 `targets esp32s3.cpu0` 为当前目标时执行，否则会报 `Failed to find bank 'esp32s3.cpu1.flash'`。
 
+### 7.7 第二轮代码审查修复后回归（边界保护 / CDC 重同步 / IRAM 强内联 / TX 快速降档）
+
+修复范围：`#1` `dap_protocol.c` 复合命令 (`0x7E`/`0x7F`) `resp_cap` 剩余容量检查（消除 BSS 越界风险）；`#2` `CH_SYS` 携带 `boot_id` + TX 侧检测 RX 上线/重启自动重推 CDC `LINE_CODING` / `DTR/RTS` 与发送失败清除去重缓存；`#3` `WL_FLAG_CDC_SYN` 消除 `1/128` `gen` 碰撞 + 接收满缓冲返回 `WL_ACK_NACK_BUSY` 零丢字节 + 发送超时有界重试；`#4` SWD/JTAG 热路径全部改 `FORCE_INLINE_ATTR`（`-Os` 下 `wireless_probe_rx.elf` 仅剩 `40376b40 T dap_swd_transfer` 与 `40377a18 T dap_jtag_transfer` 两个 IRAM 符号，彻底消除原有 5 个 Flash IROM 外提调用）；`#5` TX 端 `CH_DAP` 接入 `espnow_send_cb` 底层失败快速降档；`#6a/#6c/#6d/#6e` 内嵌 `DAP_Info` 序列号/包长同步、模式切换反初始化 `s_stopping` 排空保护、DAP 模式下延后下发目标 DTR/RTS 及文档同步（按要求保持 `touch_cst816d.c` 不改动）。
+
+| 接口与目标 | 工况 / 动作 | 结果 / 关键指标 | 耗时 / 吞吐 | RX `retry / fail / crc / dup` |
+| :--- | :--- | :--- | :--- | :---: |
+| **CDC 重同步 + 延后 DTR/RTS** | 保持 `COM8 @ 1500000` 打开并硬复位 RX `COM5` | TX 捕获 `boot 4 -> 15` 自动重推 `baud=1500000, dtr=0, rts=0`，RX 枚举 `CH343` 后无误触发复位，重启前后 `esptool -b 1500000 chip-id` 均 `rc=0` | — | — |
+| **USB ISP → ESP32-S3** | `1500000` 烧录 `espnow_jammer` 3 分区 | **`rc=0`**, Hash ✓ | 墙钟 `8.56 s`（app `1320.9 kbit/s`） | `0 / 0 / 0 / 0` |
+| **USB ISP → ESP32-S3** | `ECHO ON` 二进制回环 `16 KiB` | **`ok=True`** | `1.515 s` (`10.56 KiB/s`) | `fail=0, crc=0` |
+| **JTAG → ESP32-S3** | `4 MHz`, `CLK HI`, 双核 `cpu0/cpu1` `Examination succeed` + `program_esp` (`bootloader` + `partition-table` `verify`) | **`rc=0`**, `Verify OK` | 墙钟 `20.51 s`（对比修复前 `21.14 s`） | `0 / 0 / 0 / 0` |
+| **SWD → STM32G474** | `4 MHz`, `CLK HI`, 64K SRAM 读写 + 64K Flash 擦写校验读回擦除 | **`rc=0`**, SHA-256 ✓ | 墙钟 **`6.09 s`**（修复前 `7.73 s`，`-21.2%`；`594/717/2059/552/628/1103 ms`，`fl_dump` `1615 → 628 ms` 提速 **2.57×**） | `0 / 0 / 0 / 0` |
+| **SWD → STM32G474** | `4 MHz`, `CLK LO`, 64K SRAM 读写 + 64K Flash 读回 | **`rc=0`** | 墙钟 **`2.69 s`**（修复前 `3.04 s`；`828/706/828 ms`） | `0 / 0 / 0 / 0` |
+| **SWD → STM32G474** | `1 MHz`, `CLK LO`, 64K SRAM 读写 + 64K Flash 读回 | **`rc=0`** | 墙钟 **`3.81 s`**（修复前 `7.85 s`，**2.06×**；`1390/729/1412 ms`） | `0 / 0 / 0 / 0` |
+| **免插拔切回** | `ESP32-S3 JTAG (4 MHz) → STM32G474 SWD (4 MHz)` | 均 **`rc=0`**（`0x120034e5` / `DPIDR 0x2ba01477`） | — | `0 / 0 / 0 / 0` |
+
 ---
 
 ## 8. 待人工实机复测项

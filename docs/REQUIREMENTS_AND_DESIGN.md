@@ -41,7 +41,7 @@
 | LCD 控制 | `RST` / `WR` / `RS` / `CS` / `TE` | `IO10` / `IO11` / `IO12` / `IO13` / `IO21` | 背光硬件常亮（无 BL GPIO） |
 | 触摸 (CST816D) | `INT` / `RST` / `SDA` / `SCL` | `IO14` / `IO15` / `IO16` / `IO17` | I2C 400 kHz, 地址 `0x15`, `INT` 上升沿 |
 
-- **UI 与显示**：LVGL 9.6.0 采用 `flush_wait_cb` 二进制信号量同步（ISR 零日志）；大按键布局（`MODE 206×62`、`FLIP 90×62`、`PKT 206×62`、`STATE 90×62` 或 `USB ISP` 遥测卡 `304×62`）；CST816D 映射与 ST7789 翻转方向一致。
+- **UI 与显示**：LVGL 9.6.0 采用 `flush_wait_cb` 二进制信号量同步（ISR 零日志）；大按键布局（第一行 `MODE 206×62`、`FLIP 90×62`；第二行 DAP 模式 `PKT 120×62`、`SPD 94×62`、`STATE 74×62`，或 `USB ISP` 遥测卡 `304×62`）；CST816D 映射与 ST7789 翻转方向一致。
 
 ### 2.2 接收机引脚表（[接收机原理图](file:///e:/ESP32IDF/esp32wirelessprobe/hardware/接收机SCH_Schematic2_2026-12-28.pdf)）
 
@@ -65,7 +65,7 @@ Offset  Len  Field
 0       2    magic    "WP" (0x57, 0x50)
 2       1    ver      0x03
 3       1    channel  0x01=SYS, 0x02=DAP, 0x03=CDC_DATA, 0x04=CDC_CTRL, 0x10=ACK
-4       1    flags    bit0=ABORT_FAST, bit1=REQ_ACK, bit2=IS_RESP
+4       1    flags    bit0=ABORT_FAST, bit1=REQ_ACK, bit2=IS_RESP, bit3=DAP_QUEUE, bit4=CDC_SYN
 5       1    seq      方向内递增序号
 6       1    gen      会话代（DAP USB 会话代 / CDC 随机奇数会话代）
 7       2    len      payload 长度（LE，0..1440）
@@ -81,8 +81,8 @@ Offset  Len  Field
 1. **`CH_SYS`**：心跳 `PING/PONG`（携带 RSSI、工作模式、目标 USB 信息、信用值）、模式切换 `SET_MODE` 与主动信用更新 `CDC_CREDIT`。
 2. **`CH_DAP`（2 帧 RPC + 零拷贝 `W=4` 流水线）**：
    - 请求/响应取消冗余 `WL_CH_ACK`（每命令 4 帧 → 2 帧）。
-   - RX 使用 8 槽静态池 + 1B 索引队列、4 槽 `(seq, gen, len, crc)` 去重守卫与响应缓存；`DAP_TransferAbort` 走接收回调 fast-path。
-   - TX 使用 8 槽静态 USB 环缓、`s_rx_acc_needed` 懒解析与 4 槽 `s_inflight[]` 并发调度（本地命令与 `Disconnect` 自动 Barrier），任务通知即刻唤醒；`DAP_PACKET_QUEUE_COUNT = 8`。
+   - RX 使用 8 槽静态池 + 1B 索引队列（含 `0xFF` 哨兵零延迟补发唤醒）、8 槽 `(seq, gen, len, crc)` 去重守卫与响应缓存；`DAP_TransferAbort` 走接收回调 fast-path。
+   - TX 使用 8 槽静态 USB 环缓、`s_rx_acc_needed` 懒解析与 8 槽 `s_inflight[8]` 调度（常规并发上限 `W=4`，支持 `ID_DAP_QueueCommands` 批执行，本地命令与 `Disconnect` 自动 Barrier），任务通知即刻唤醒；`DAP_PACKET_QUEUE_COUNT = 8`。
 3. **`CH_CDC_DATA` / `CH_CDC_CTRL`（Go-Back-N 滑动窗口 + 抗干扰退避）**：
    - 双端 `StreamBuffer` 各 `24 KiB`（17 credits），独立 `s_cdc_ack_q` 与随机会话代 `s_cdc_tx_gen`，遇短帧/`0xC0` SLIP 尾字节/偶数 `seq`/窗口≥3/信用紧张时请求累积 ACK。
    - **自适应 RTO 与降窗**：按速率档位取基础 RTO（`60/85/110/140 ms`）并随重试阶梯退避（每步 `+40 ms`，上限 `380 ms`）；重度拥塞时发送窗口自动收敛 `W=4 → 2 → 1`（stop-and-wait），`WL_CDC_RETRY_MAX = 24`。

@@ -34,6 +34,7 @@ _Static_assert(WL_MAX_FRAME_LEN <= ESP_NOW_MAX_DATA_LEN_V2,
 #define WL_FLAG_REQ_ACK       (1U << 1)
 #define WL_FLAG_IS_RESP       (1U << 2)
 #define WL_FLAG_DAP_QUEUE     (1U << 3)
+#define WL_FLAG_CDC_SYN       (1U << 4)
 
 /* ACK Codes (CH_ACK payload[0] = code, payload[1] = acked_channel, payload[2] = credits) */
 #define WL_ACK_OK             0x00U
@@ -51,6 +52,10 @@ _Static_assert(WL_MAX_FRAME_LEN <= ESP_NOW_MAX_DATA_LEN_V2,
 #define WL_SYS_SET_DAP_CLK    0x06U
 
 #define WL_SYS_FLAG_DAP_FAST_CLK (1U << 0)
+#define WL_SYS_FLAG_PKT_SHIFT    1U
+#define WL_SYS_FLAG_PKT_MASK     (0x03U << WL_SYS_FLAG_PKT_SHIFT) /* 0=1024, 1=64, 2=256 */
+#define WL_SYS_FLAG_BOOT_SHIFT   4U
+#define WL_SYS_FLAG_BOOT_MASK    (0x0FU << WL_SYS_FLAG_BOOT_SHIFT) /* non-zero 1..15 boot id */
 
 typedef struct {
     uint8_t channel;

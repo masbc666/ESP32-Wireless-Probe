@@ -89,6 +89,7 @@ static USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint8_t s_out_buf[CDC_MAX_MPS];
 static USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint8_t s_in_buf[WL_MAX_PAYLOAD_LEN];
 
 static volatile bool s_configured;
+static volatile bool s_stopping;
 static volatile bool s_out_paused;
 static volatile bool s_in_busy;
 static volatile bool s_in_zlp;
@@ -120,16 +121,65 @@ static uint8_t compute_credits(void)
     return (c > 255U) ? 255U : (uint8_t)c;
 }
 
-uint8_t usb_cdc_mode_on_uplink_data(const uint8_t *data, uint16_t len)
+bool usb_cdc_mode_on_uplink_data(const uint8_t *data, uint16_t len, uint8_t *credits_out)
 {
-    if (s_rx_sb && data && len > 0U) {
-        (void)xStreamBufferSend(s_rx_sb, data, len, 0);
-        app_state_add_serial_bytes(0, len);
-        if (s_in_task) {
-            xTaskNotifyGive(s_in_task);
+    bool accepted = true;
+    if (data && len > 0U) {
+        if (!s_rx_sb || xStreamBufferSpacesAvailable(s_rx_sb) < len) {
+            accepted = false; /* Do not partially write; trigger WL_ACK_NACK_BUSY */
+        } else {
+            (void)xStreamBufferSend(s_rx_sb, data, len, 0);
+            app_state_add_serial_bytes(0, len);
+            if (s_in_task) {
+                xTaskNotifyGive(s_in_task);
+            }
         }
     }
-    return compute_credits();
+    if (credits_out) {
+        *credits_out = compute_credits();
+    }
+    return accepted;
+}
+
+void usb_cdc_mode_on_peer_reconnected(void)
+{
+    if (s_stopping || !s_ctrl_q) {
+        return;
+    }
+    struct cdc_line_coding lc_snap;
+    bool dtr_snap;
+    bool rts_snap;
+    bool active;
+    portENTER_CRITICAL(&s_cdc_mux);
+    s_queued_lc_valid = false;
+    s_queued_ls_valid = false;
+    lc_snap = s_cur_lc;
+    dtr_snap = s_dtr;
+    rts_snap = s_rts;
+    active = s_configured && !s_stopping;
+    portEXIT_CRITICAL(&s_cdc_mux);
+
+    if (!active) {
+        return;
+    }
+    cdc_ctrl_evt_t lc_evt = {
+        .type = CDC_CTRL_EVT_LINE_CODING,
+        .lc = {
+            .baud_rate = lc_snap.dwDTERate,
+            .stop_bits = lc_snap.bCharFormat,
+            .parity = lc_snap.bParityType,
+            .data_bits = lc_snap.bDataBits,
+        },
+    };
+    cdc_ctrl_evt_t ls_evt = {
+        .type = CDC_CTRL_EVT_LINE_STATE,
+        .ls = {
+            .dtr = dtr_snap ? 1U : 0U,
+            .rts = rts_snap ? 1U : 0U,
+        },
+    };
+    (void)xQueueSend(s_ctrl_q, &lc_evt, 0);
+    (void)xQueueSend(s_ctrl_q, &ls_evt, 0);
 }
 
 uint8_t usb_cdc_mode_get_credits(void)
@@ -169,7 +219,11 @@ void usbd_cdc_acm_set_line_coding(uint8_t busid, uint8_t intf, struct cdc_line_c
         .lc = next_lc,
     };
     BaseType_t hpw = pdFALSE;
-    (void)xQueueSendFromISR(s_ctrl_q, &evt, &hpw);
+    if (xQueueSendFromISR(s_ctrl_q, &evt, &hpw) != pdTRUE) {
+        portENTER_CRITICAL_SAFE(&s_cdc_mux);
+        s_queued_lc_valid = false;
+        portEXIT_CRITICAL_SAFE(&s_cdc_mux);
+    }
     if (hpw == pdTRUE) portYIELD_FROM_ISR();
 }
 
@@ -217,7 +271,11 @@ void usbd_cdc_acm_set_rts(uint8_t busid, uint8_t intf, bool rts)
         .ls = next_ls,
     };
     BaseType_t hpw = pdFALSE;
-    (void)xQueueSendFromISR(s_ctrl_q, &evt, &hpw);
+    if (xQueueSendFromISR(s_ctrl_q, &evt, &hpw) != pdTRUE) {
+        portENTER_CRITICAL_SAFE(&s_cdc_mux);
+        s_queued_ls_valid = false;
+        portEXIT_CRITICAL_SAFE(&s_cdc_mux);
+    }
     if (hpw == pdTRUE) portYIELD_FROM_ISR();
 }
 
@@ -242,7 +300,9 @@ static void cdc_out_cb(uint8_t busid, uint8_t ep, uint32_t nbytes)
     if (nbytes > 0U && s_tx_sb) {
         (void)xStreamBufferSendFromISR(s_tx_sb, s_out_buf, nbytes, &hpw);
     }
-    if (xStreamBufferSpacesAvailable(s_tx_sb) < CDC_OUT_PAUSE_THRESH) {
+    if (s_stopping || !s_configured) {
+        s_out_paused = true;
+    } else if (xStreamBufferSpacesAvailable(s_tx_sb) < CDC_OUT_PAUSE_THRESH) {
         /* Hardware NAK backpressure: stop arming OUT until buffer drains.
          * Keep read length at CDC_MAX_MPS (64B) so DWC2 delivers clean packets. */
         s_out_paused = true;
@@ -257,6 +317,11 @@ static void cdc_in_cb(uint8_t busid, uint8_t ep, uint32_t nbytes)
 {
     (void)ep;
     (void)nbytes;
+    if (s_stopping) {
+        s_in_zlp = false;
+        s_in_busy = false;
+        return;
+    }
     if (s_in_zlp) {
         s_in_zlp = false;
         usbd_ep_start_write(busid, CDC_IN_EP, NULL, 0);
@@ -301,13 +366,33 @@ static void usb_event_cb(uint8_t busid, uint8_t event)
 static struct usbd_endpoint s_out_ep = { .ep_addr = CDC_OUT_EP, .ep_cb = cdc_out_cb };
 static struct usbd_endpoint s_in_ep  = { .ep_addr = CDC_IN_EP,  .ep_cb = cdc_in_cb };
 
+static void send_cdc_chunk_reliable(const uint8_t *chunk, uint16_t len)
+{
+    esp_err_t ret = ESP_OK;
+    for (uint8_t attempt = 0; attempt < 5U; attempt++) {
+        ret = wl_cdc_send_data(chunk, len, 3000);
+        if (ret == ESP_OK) {
+            app_state_add_serial_bytes((uint32_t)len, 0);
+            return;
+        }
+        /* Stop retrying on peer offline, USB disconnect/stop, or pending ctrl command */
+        if (!wl_is_peer_online() || !s_configured || s_stopping ||
+            uxQueueMessagesWaiting(s_ctrl_q) > 0U) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (!s_stopping && wl_is_peer_online()) {
+        ESP_LOGW(TAG, "CDC TX send(%u) failed after retries: %s", (unsigned)len, esp_err_to_name(ret));
+    }
+}
+
 static void flush_tx_sb_now(uint8_t *chunk)
 {
     for (;;) {
         size_t n = xStreamBufferReceive(s_tx_sb, chunk, WL_MAX_PAYLOAD_LEN, 0);
         if (n == 0U) break;
-        (void)wl_cdc_send_data(chunk, (uint16_t)n, 3000);
-        app_state_add_serial_bytes((uint32_t)n, 0);
+        send_cdc_chunk_reliable(chunk, (uint16_t)n);
     }
 }
 
@@ -319,28 +404,48 @@ static void cdc_tx_task(void *arg)
 
     for (;;) {
         /* 1. Process control commands ONLY after flushing pending TX data (barrier!) */
-        while (xQueueReceive(s_ctrl_q, &evt, 0) == pdTRUE) {
+        while (!s_stopping && xQueueReceive(s_ctrl_q, &evt, 0) == pdTRUE) {
             flush_tx_sb_now(chunk);
             app_state_set_serial_cfg(s_baud, s_dtr, s_rts);
             if (evt.type == CDC_CTRL_EVT_LINE_CODING) {
                 ESP_LOGI(TAG, "[CDC_TX_CTRL] LINE_CODING baud=%lu stop=%u parity=%u bits=%u",
                          (unsigned long)evt.lc.baud_rate, evt.lc.stop_bits,
                          evt.lc.parity, evt.lc.data_bits);
-                (void)wl_cdc_send_ctrl(WL_CDC_CTRL_LINE_CODING, &evt.lc, sizeof(evt.lc), 500);
+                const esp_err_t cret = wl_cdc_send_ctrl(WL_CDC_CTRL_LINE_CODING, &evt.lc, sizeof(evt.lc), 1500);
+                if (cret != ESP_OK) {
+                    ESP_LOGW(TAG, "[CDC_TX_CTRL] LINE_CODING failed: %s (clearing dedup)", esp_err_to_name(cret));
+                    portENTER_CRITICAL_SAFE(&s_cdc_mux);
+                    s_queued_lc_valid = false;
+                    portEXIT_CRITICAL_SAFE(&s_cdc_mux);
+                }
             } else if (evt.type == CDC_CTRL_EVT_LINE_STATE) {
                 ESP_LOGI(TAG, "[CDC_TX_CTRL] LINE_STATE dtr=%u rts=%u", evt.ls.dtr, evt.ls.rts);
-                (void)wl_cdc_send_ctrl(WL_CDC_CTRL_LINE_STATE, &evt.ls, sizeof(evt.ls), 500);
+                const esp_err_t cret = wl_cdc_send_ctrl(WL_CDC_CTRL_LINE_STATE, &evt.ls, sizeof(evt.ls), 1500);
+                if (cret != ESP_OK) {
+                    ESP_LOGW(TAG, "[CDC_TX_CTRL] LINE_STATE failed: %s (clearing dedup)", esp_err_to_name(cret));
+                    portENTER_CRITICAL_SAFE(&s_cdc_mux);
+                    s_queued_ls_valid = false;
+                    portEXIT_CRITICAL_SAFE(&s_cdc_mux);
+                }
             } else if (evt.type == CDC_CTRL_EVT_BREAK) {
                 ESP_LOGI(TAG, "[CDC_TX_CTRL] SEND_BREAK ms=%u", evt.break_ms);
-                (void)wl_cdc_send_ctrl(WL_CDC_CTRL_SEND_BREAK, &evt.break_ms, sizeof(evt.break_ms), 500);
+                const esp_err_t cret = wl_cdc_send_ctrl(WL_CDC_CTRL_SEND_BREAK, &evt.break_ms, sizeof(evt.break_ms), 1500);
+                if (cret != ESP_OK) {
+                    ESP_LOGW(TAG, "[CDC_TX_CTRL] SEND_BREAK failed: %s", esp_err_to_name(cret));
+                }
             }
         }
 
+        if (s_stopping) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+
         /* 2. Resume USB OUT if hardware backpressure was active and space freed */
-        if (s_out_paused && s_configured &&
+        if (s_out_paused && s_configured && !s_stopping &&
             xStreamBufferSpacesAvailable(s_tx_sb) >= (CDC_OUT_PAUSE_THRESH * 2U)) {
             portENTER_CRITICAL_SAFE(&s_cdc_mux);
-            if (s_out_paused) {
+            if (s_out_paused && s_configured && !s_stopping) {
                 s_out_paused = false;
                 usbd_ep_start_read(TX_USB_BUS_ID, CDC_OUT_EP, s_out_buf, CDC_MAX_MPS);
             }
@@ -357,7 +462,7 @@ static void cdc_tx_task(void *arg)
         /* Flush short SLIP frames (tail byte 0xC0) with 0 ms wait to cut esptool RTT */
         if (!(got <= 64U && chunk[got - 1U] == 0xC0U)) {
             while (got < sizeof(chunk)) {
-                if (uxQueueMessagesWaiting(s_ctrl_q) > 0U) {
+                if (uxQueueMessagesWaiting(s_ctrl_q) > 0U || s_stopping) {
                     break; /* Stop coalescing so baud/DTR/RTS barrier executes immediately */
                 }
                 const size_t more = xStreamBufferReceive(s_tx_sb, &chunk[got],
@@ -368,8 +473,7 @@ static void cdc_tx_task(void *arg)
                 got += more;
             }
         }
-        (void)wl_cdc_send_data(chunk, (uint16_t)got, 3000);
-        app_state_add_serial_bytes((uint32_t)got, 0);
+        send_cdc_chunk_reliable(chunk, (uint16_t)got);
     }
 }
 
@@ -378,20 +482,28 @@ static void cdc_in_pump_task(void *arg)
     (void)arg;
     uint8_t last_credits = 255U;
     for (;;) {
-        if (!s_configured || s_in_busy) {
+        if (s_stopping || !s_configured || s_in_busy) {
             (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
             continue;
         }
         const size_t n = xStreamBufferReceive(s_rx_sb, s_in_buf, sizeof(s_in_buf), pdMS_TO_TICKS(10));
         if (n > 0U) {
-            s_in_zlp = ((n % CDC_MAX_MPS) == 0U);
-            s_in_busy = true;
-            usbd_ep_start_write(TX_USB_BUS_ID, CDC_IN_EP, s_in_buf, (uint32_t)n);
-            const uint8_t c = compute_credits();
-            if (last_credits <= 3U && c >= 6U) {
-                (void)wl_sys_send_credit_update(c);
+            bool started = false;
+            portENTER_CRITICAL(&s_cdc_mux);
+            if (s_configured && !s_stopping && !s_in_busy) {
+                s_in_zlp = ((n % CDC_MAX_MPS) == 0U);
+                s_in_busy = true;
+                usbd_ep_start_write(TX_USB_BUS_ID, CDC_IN_EP, s_in_buf, (uint32_t)n);
+                started = true;
             }
-            last_credits = c;
+            portEXIT_CRITICAL(&s_cdc_mux);
+            if (started) {
+                const uint8_t c = compute_credits();
+                if (last_credits <= 3U && c >= 6U) {
+                    (void)wl_sys_send_credit_update(c);
+                }
+                last_credits = c;
+            }
         }
     }
 }
@@ -426,5 +538,10 @@ esp_err_t usb_cdc_mode_start(void)
 
 void usb_cdc_mode_stop(void)
 {
+    portENTER_CRITICAL(&s_cdc_mux);
+    s_stopping = true;
+    s_configured = false;
+    portEXIT_CRITICAL(&s_cdc_mux);
+    vTaskDelay(pdMS_TO_TICKS(15));
     usbd_deinitialize(TX_USB_BUS_ID);
 }

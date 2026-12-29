@@ -39,10 +39,13 @@ typedef struct {
     void (*on_dap_abort)(void);
     void (*on_sys_mode)(probe_mode_t mode);
     void (*on_sys_dap_fast_clk)(bool fast_clk);
+    void (*on_sys_dap_pkt_size)(uint16_t pkt_size);
     void (*on_sys_target_status)(const probe_usb_target_info_t *info);
     /* Called inside Wi-Fi RX task context for accepted ordered CDC data chunks.
-     * Return remaining RX credit count (0..255, e.g. free_bytes / 1024). */
-    uint8_t (*on_cdc_data)(const uint8_t *data, uint16_t len);
+     * Return true if the full chunk was accepted, false if buffer space was
+     * insufficient (triggers WL_ACK_NACK_BUSY without advancing expect_seq).
+     * Always write remaining RX credit count to *credits_out. */
+    bool (*on_cdc_data)(const uint8_t *data, uint16_t len, uint8_t *credits_out);
     /* Return current RX credit count (called when sending heartbeat/credit ACK). */
     uint8_t (*get_cdc_credits)(void);
     /* Called inside Wi-Fi RX task context for CDC control commands.
@@ -60,11 +63,14 @@ int8_t wl_get_last_rssi(void);
 uint8_t wl_get_rate_tier(void);
 void wl_get_stats(wl_stats_t *out);
 void wl_get_local_mac(uint8_t mac_out[6]);
+void wl_get_peer_mac(uint8_t mac_out[6]);
+uint8_t wl_get_peer_boot_id(void);
 
 /* ---- CH_SYS ---- */
 esp_err_t wl_sys_ping(probe_mode_t local_mode, const probe_usb_target_info_t *target_info);
 esp_err_t wl_sys_set_mode(probe_mode_t mode, uint32_t timeout_ms);
 esp_err_t wl_sys_set_dap_fast_clk(bool fast_clk, uint32_t timeout_ms);
+void wl_sys_set_local_dap_pkt_size(uint16_t pkt_size);
 esp_err_t wl_sys_send_target_status(const probe_usb_target_info_t *info);
 esp_err_t wl_sys_send_credit_update(uint8_t credits);
 

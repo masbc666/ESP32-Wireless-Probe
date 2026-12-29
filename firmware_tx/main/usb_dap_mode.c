@@ -101,6 +101,7 @@ static portMUX_TYPE s_usb_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool s_out_idle = true;
 static volatile bool s_in_idle = true;
 static volatile bool s_in_zlp_pending;
+static volatile bool s_stopping;
 
 static uint8_t s_rx_acc[DAP_PACKET_SIZE];
 static uint16_t s_rx_acc_len;
@@ -219,7 +220,7 @@ static void session_reset_state(bool bump_gen)
 
 static void start_out_if_ready(void)
 {
-    if (!s_out_idle || s_req_count >= DAP_REQ_QUEUE_DEPTH) {
+    if (s_stopping || !s_out_idle || s_req_count >= DAP_REQ_QUEUE_DEPTH) {
         return;
     }
     s_out_idle = false;
@@ -229,7 +230,7 @@ static void start_out_if_ready(void)
 
 static void start_in_if_ready(void)
 {
-    if (!s_in_idle || s_resp_count == 0U) {
+    if (s_stopping || !s_in_idle || s_resp_count == 0U) {
         return;
     }
     dap_pkt_item_t *tx_pkt = &s_resp_ring[s_resp_tail];
@@ -877,6 +878,7 @@ esp_err_t usb_dap_mode_start(uint16_t packet_size, bool compat)
 
     s_pkt_size = (packet_size == 64U || packet_size == 256U || packet_size == 1024U) ? packet_size : 1024U;
     s_pkt_compat = (s_pkt_size > 64U) ? compat : false;
+    wl_sys_set_local_dap_pkt_size(s_pkt_size);
 
     s_req_head = s_req_tail = s_req_count = 0U;
     s_resp_head = s_resp_tail = s_resp_count = 0U;
@@ -896,6 +898,10 @@ esp_err_t usb_dap_mode_start(uint16_t packet_size, bool compat)
 
 void usb_dap_mode_stop(void)
 {
+    portENTER_CRITICAL_SAFE(&s_usb_mux);
+    s_stopping = true;
+    portEXIT_CRITICAL_SAFE(&s_usb_mux);
+    vTaskDelay(pdMS_TO_TICKS(15));
     usbd_deinitialize(TX_USB_BUS_ID);
 }
 
@@ -914,6 +920,7 @@ bool usb_dap_mode_cycle_packet_size(uint16_t *new_size, bool *new_compat)
     }
     s_pkt_size = s_mode_opts[idx].packet_size;
     s_pkt_compat = s_mode_opts[idx].compat;
+    wl_sys_set_local_dap_pkt_size(s_pkt_size);
     portENTER_CRITICAL_SAFE(&s_usb_mux);
     acc_reset();
     portEXIT_CRITICAL_SAFE(&s_usb_mux);
@@ -933,6 +940,7 @@ bool usb_dap_mode_set_packet_size(uint16_t packet_size, bool compat)
     }
     s_pkt_size = packet_size;
     s_pkt_compat = (packet_size > 64U) ? compat : false;
+    wl_sys_set_local_dap_pkt_size(s_pkt_size);
     portENTER_CRITICAL_SAFE(&s_usb_mux);
     acc_reset();
     portEXIT_CRITICAL_SAFE(&s_usb_mux);

@@ -105,6 +105,8 @@ static void console_cmd_task(void *arg)
 static void sys_task(void *arg)
 {
     (void)arg;
+    bool prev_online = false;
+    uint8_t prev_peer_boot = 0U;
     for (;;) {
         if (s_switch_req) {
             const probe_mode_t next = s_switch_target;
@@ -128,7 +130,19 @@ static void sys_task(void *arg)
         }
 
         (void)wl_sys_ping(s_boot_mode, NULL);
-        app_state_set_link(wl_is_peer_online(), wl_get_last_rssi());
+        const bool online = wl_is_peer_online();
+        const uint8_t pboot = wl_get_peer_boot_id();
+        if (s_boot_mode == PROBE_MODE_USB_ISP && online &&
+            (!prev_online || (pboot != 0U && prev_peer_boot != 0U && pboot != prev_peer_boot))) {
+            ESP_LOGI(TAG, "RX online/reboot detected (boot %u -> %u); resyncing CDC ctrl",
+                     (unsigned)prev_peer_boot, (unsigned)pboot);
+            usb_cdc_mode_on_peer_reconnected();
+        }
+        prev_online = online;
+        if (pboot != 0U) {
+            prev_peer_boot = pboot;
+        }
+        app_state_set_link(online, wl_get_last_rssi());
         (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
     }
 }
@@ -160,6 +174,7 @@ void app_main(void)
     if (wl_init(WL_ROLE_TRANSMITTER, &cbs) != ESP_OK) {
         ESP_LOGE(TAG, "ESP-NOW init failed; USB remains available");
     } else {
+        wl_sys_set_local_dap_pkt_size(cfg.dap_packet_size);
         (void)wl_sys_set_mode(s_boot_mode, 400);
         (void)wl_sys_set_dap_fast_clk(cfg.dap_fast_clk, 400);
     }

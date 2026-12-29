@@ -90,13 +90,13 @@ flowchart LR
     subgraph TX_P["TX 侧 (usb_dap_mode.c)"]
         P1["生产者: dap_out_cb ISR (读 64B -> s_out_buf, 拼帧 s_rx_acc + 懒解析)"]
         B1["缓冲: s_req_ring[8] (静态环缓 8x1028B, s_usb_mux 保护)"]
-        C1["调度者: dap_tx_task (4 槽 s_inflight[4], 按序派发/乱序重排/RTO重传)"]
+        C1["调度者: dap_tx_task (8 槽 s_inflight[8], W=4 并发/8槽 QueueCommands/RTO重传)"]
         B4["缓冲: s_resp_ring[8] (静态环缓 8x1028B)"]
         C4["消费者: dap_in_cb ISR (-> s_in_buf 1024B + ZLP)"]
     end
 
     subgraph RX_P["RX 侧 (wireless_link.c + dap_rx_task)"]
-        P2["生产者: espnow_recv_cb (复用 CRC32, 查 4 槽去重表 s_dap_hist[4])"]
+        P2["生产者: espnow_recv_cb (复用 CRC32, 查 8 槽去重表 s_dap_hist[8])"]
         B2["缓冲: s_dap_rx_pool[8] (静态池 8x1444B, 队列仅传 1B 索引)"]
         C2["消费者: dap_rx_task (Core1 执行 SWD/JTAG, 写缓存并回包)"]
     end
@@ -115,8 +115,8 @@ flowchart LR
    - **无线层 `s_dap_rx_pool[8]`**：配合 `s_dap_rx_free_q` 与 `s_dap_rx_q` 两条 **`8 × 1B` 索引队列**，`espnow_recv_cb` 取索引 → 拷载荷 → 推索引，任务处理完归还索引；零 `malloc`、零阻塞、零 1.4 KB 级队列拷贝。
 3. **单通知双事件唤醒 + 按序提交**：
    - `dap_tx_task` 通过 `wl_dap_set_rx_notify_task()` 将 **USB OUT 来新包** 与 **Wi-Fi 来新回复** 统一路由至 `ulTaskNotifyTake()`，零轮询。
-   - `s_inflight[4]` 最多允许 4 条请求并发；响应按 `(seq, gen)` 填入对应槽位，严格从 `s_inflight[0]` 连续就绪项按 FIFO 刷入 USB IN。本地命令（`DAP_Info` / `DAP_HostStatus`）与 `DAP_Disconnect` 作为 Barrier 等待 `s_inflight_cnt == 0`。
-   - RX 侧 `s_dap_hist[4]` 维护最近 4 条请求的 `(seq, gen, req_len, req_crc)` 去重守卫与响应缓存（直接复用解码阶段 `f->crc`，全流程仅算 1 次 CRC32）。
+   - `s_inflight[8]` 支持常规最多 `4` 条请求并发（`DAP_INFLIGHT_MAX = 4`）以及最多 `8` 条 `ID_DAP_QueueCommands` 批执行；响应按 `(seq, gen)` 填入对应槽位，严格从 `s_inflight[0]` 连续就绪项按 FIFO 刷入 USB IN。本地命令（`DAP_Info` / `DAP_HostStatus`）与 `DAP_Disconnect` 作为 Barrier 等待 `s_inflight_cnt == 0`。
+   - RX 侧 `s_dap_hist[8]` 维护最近 `8` 条请求的 `(seq, gen, req_len, req_crc)` 去重守卫与响应缓存（直接复用解码阶段 `f->crc`，全流程仅算 1 次 CRC32），配合 `0xFF` 哨兵零延迟唤醒重发。
 
 ---
 
@@ -199,12 +199,12 @@ sequenceDiagram
 | 所属模块 | 对象名 | 结构与容量 | RAM | 生产者 → 消费者 | 锁 / 同步原语 |
 | :--- | :--- | :--- | ---: | :--- | :--- |
 | **无线层** | `s_dap_rx_pool[8]` | 静态池 `8 × 1444B` | ~11.6 KB | `espnow_recv_cb` → `dap_rx`/`dap_tx` | `s_dap_rx_free_q` / `s_dap_rx_q` (`8 × 1B`) |
-| **无线层** | `s_dap_hist[4]` | 环形表 `4 × 1040B` | ~4.2 KB | `espnow_recv_cb` ↔ `send_resp` | `s_guard_mux` 自旋锁 + `s_dap_resend_mask` |
+| **无线层** | `s_dap_hist[8]` | 环形表 `8 × 1040B` | ~8.3 KB | `espnow_recv_cb` ↔ `send_resp` | `s_guard_mux` 自旋锁 + `s_dap_resend_mask` + `0xFF` 哨兵 |
 | **无线层** | `s_cdc_win[4]` | 滑窗 `4 × 1456B` | ~5.8 KB | `wl_cdc_send_data` → `cdc_drain_acks` | `s_cdc_tx_mux` 互斥锁 |
 | **无线层** | `s_cdc_ack_q` / `s_ack_q` | Queue `12×5B` / `8×5B` | <0.4 KB | `espnow_recv_cb` → 发送任务 | 隔离 CDC 与 SYS/CTRL ACK |
 | **无线层** | `s_*_tx_frame` (×3) | 静态帧 `3 × 1453B` | ~4.4 KB | 各发送 API → `esp_now_send` | `s_dap/cdc/sys_tx_mux` 各自独立互斥锁 |
 | **TX DAP** | `s_req_ring` / `s_resp_ring` | 静态环缓 `2 × 8 × 1028B` | ~16.4 KB | USB ISR ↔ `dap_tx_task` | `s_usb_mux` 自旋锁 + `TaskNotify` |
-| **TX DAP** | `s_inflight[4]` | 管线槽 `4 × 2060B` | ~8.2 KB | `dap_tx_task` 内部管理 | 单任务拥有，无锁 |
+| **TX DAP** | `s_inflight[8]` | 管线槽 `8 × 2060B` | ~16.5 KB | `dap_tx_task` 内部管理（常规 `W=4` / 队列批 8） | 单任务拥有，无锁 |
 | **TX DAP** | `s_out_buf` / `s_in_buf` | DMA `64B` / `1024B` | ~1.1 KB | DWC2 ↔ `s_rx_acc(1KB)` / `s_resp_ring` | `s_out_idle` / `s_in_idle` + `s_usb_mux` |
 | **TX ISP** | `s_tx_sb` / `s_rx_sb` | StreamBuffer `2 × 24 KiB` | 48.0 KB | USB ISR / Wi-Fi ↔ `cdc_tx`/`cdc_in` | SPSC 无锁 + `<2KB` 硬件 NAK 反压 |
 | **TX ISP** | `s_ctrl_q` | Queue `16 × 20B` | ~0.4 KB | CherryUSB 控制 ISR → `cdc_tx_task` | `s_cdc_mux` 去重 + 严格数据 Barrier |

@@ -17,6 +17,8 @@ static volatile probe_mode_t s_mode = PROBE_MODE_DAP;
 static volatile bool s_mode_dirty;
 static volatile bool s_dap_fast_clk = true;
 static volatile bool s_clk_dirty;
+static volatile uint16_t s_dap_pkt_size = DAP_PACKET_SIZE;
+static volatile bool s_pkt_size_dirty;
 static TaskHandle_t s_hb_task;
 
 static void on_dap_abort(void)
@@ -40,6 +42,17 @@ static void on_sys_dap_fast_clk(bool fast_clk)
     if (fast_clk != s_dap_fast_clk) {
         s_dap_fast_clk = fast_clk;
         s_clk_dirty = true;
+        if (s_hb_task) {
+            xTaskNotifyGive(s_hb_task);
+        }
+    }
+}
+
+static void on_sys_dap_pkt_size(uint16_t pkt_size)
+{
+    if ((pkt_size == 64U || pkt_size == 256U || pkt_size == 1024U) && pkt_size != s_dap_pkt_size) {
+        s_dap_pkt_size = pkt_size;
+        s_pkt_size_dirty = true;
         if (s_hb_task) {
             xTaskNotifyGive(s_hb_task);
         }
@@ -161,6 +174,10 @@ static void heartbeat_task(void *arg)
             dap_gpio_set_fast_mode(s_dap_fast_clk);
             ESP_LOGI(TAG, "DAP clock mode -> %s", s_dap_fast_clk ? "HIGH-SPEED" : "LOW-SPEED");
         }
+        if (s_pkt_size_dirty) {
+            s_pkt_size_dirty = false;
+            dap_protocol_set_info(NULL, s_dap_pkt_size);
+        }
         probe_usb_target_info_t info;
         usb_host_bridge_get_target_info(&info);
         (void)wl_sys_ping(s_mode, &info);
@@ -177,6 +194,7 @@ void app_main(void)
         .on_dap_abort = on_dap_abort,
         .on_sys_mode = on_sys_mode,
         .on_sys_dap_fast_clk = on_sys_dap_fast_clk,
+        .on_sys_dap_pkt_size = on_sys_dap_pkt_size,
         .on_sys_target_status = NULL,
         .on_cdc_data = usb_host_bridge_on_downlink_data,
         .get_cdc_credits = usb_host_bridge_get_credits,
@@ -185,6 +203,14 @@ void app_main(void)
     wl_dap_set_abort_poll(dap_protocol_abort_requested);
 
     ESP_ERROR_CHECK(wl_init(WL_ROLE_RECEIVER, &cbs));
+    {
+        uint8_t tx_mac[6] = {0};
+        char ser[13];
+        wl_get_peer_mac(tx_mac);
+        snprintf(ser, sizeof(ser), "%02X%02X%02X%02X%02X%02X",
+                 tx_mac[0], tx_mac[1], tx_mac[2], tx_mac[3], tx_mac[4], tx_mac[5]);
+        dap_protocol_set_info(ser, DAP_PACKET_SIZE);
+    }
 
     if (usb_host_bridge_init() != ESP_OK) {
         ESP_LOGW(TAG, "USB Host bridge init failed; DAP/JTAG remains active");

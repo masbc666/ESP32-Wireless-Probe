@@ -74,6 +74,7 @@ static StreamBufferHandle_t s_uplink_sb;   /* Target USB -> Wireless -> TX */
 static StreamBufferHandle_t s_downlink_sb; /* TX -> Wireless -> Target USB */
 static volatile bool s_dl_drain_req;
 static volatile bool s_ul_drain_req;
+static volatile bool s_apply_settings_req;
 static QueueHandle_t s_new_dev_q;
 static QueueHandle_t s_ctrl_q;
 
@@ -119,6 +120,10 @@ void usb_host_bridge_set_enabled(bool enabled)
     if (!enabled) {
         s_dl_drain_req = true;
         s_ul_drain_req = true;
+        s_apply_settings_req = false;
+    } else {
+        /* Apply cached baud/DTR/RTS deferred while in DAP/JTAG mode (#6d) */
+        s_apply_settings_req = true;
     }
 }
 
@@ -141,12 +146,20 @@ bool usb_host_bridge_is_loopback(void)
     return s_loopback;
 }
 
-uint8_t usb_host_bridge_on_downlink_data(const uint8_t *data, uint16_t len)
+bool usb_host_bridge_on_downlink_data(const uint8_t *data, uint16_t len, uint8_t *credits_out)
 {
+    bool accepted = true;
     if (s_enabled && s_downlink_sb && data && len > 0U) {
-        (void)xStreamBufferSend(s_downlink_sb, data, len, 0);
+        if (xStreamBufferSpacesAvailable(s_downlink_sb) < len) {
+            accepted = false; /* Do not partially write; trigger WL_ACK_NACK_BUSY */
+        } else {
+            (void)xStreamBufferSend(s_downlink_sb, data, len, 0);
+        }
     }
-    return compute_credits();
+    if (credits_out) {
+        *credits_out = compute_credits();
+    }
+    return accepted;
 }
 
 uint8_t usb_host_bridge_get_credits(void)
@@ -391,7 +404,9 @@ static void try_open_device(const new_dev_evt_t *evt)
         s_disconn_hdl = NULL;
         s_applied_lc_valid = false;
         s_applied_ls_valid = false;
-        apply_cached_settings(h);
+        if (s_enabled) {
+            apply_cached_settings(h);
+        }
         ESP_LOGI(TAG, "Opened target USB serial: %s (addr=%u VID=%04X PID=%04X intf=%u prio=%u)",
                  evt->label, evt->dev_addr, evt->vid, evt->pid, evt->intf_idx, evt->prio);
         set_target_info(true, evt->drv_type, evt->vid, evt->pid, evt->label);
@@ -504,6 +519,12 @@ static void bridge_downlink_task(void *arg)
         while (xQueueReceive(s_new_dev_q, &dev_evt, 0) == pdTRUE) {
             try_open_device(&dev_evt);
         }
+        if (s_apply_settings_req && s_enabled) {
+            s_apply_settings_req = false;
+            if (s_dev_hdl) {
+                apply_cached_settings(s_dev_hdl);
+            }
+        }
         while (xQueueReceive(s_ctrl_q, &ctrl_evt, 0) == pdTRUE) {
             handle_ctrl_evt(&ctrl_evt);
         }
@@ -560,7 +581,17 @@ static void bridge_uplink_task(void *arg)
                 got += more;
             }
         }
-        (void)wl_cdc_send_data(buf, (uint16_t)got, 3000);
+        esp_err_t sret = ESP_OK;
+        for (uint8_t attempt = 0; attempt < 5U; attempt++) {
+            sret = wl_cdc_send_data(buf, (uint16_t)got, 3000);
+            if (sret == ESP_OK || !s_enabled || !wl_is_peer_online() || s_ul_drain_req) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        if (sret != ESP_OK && s_enabled && wl_is_peer_online()) {
+            ESP_LOGW(TAG, "uplink send(%u) failed after retries: %s", (unsigned)got, esp_err_to_name(sret));
+        }
     }
 }
 

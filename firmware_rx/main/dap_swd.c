@@ -4,7 +4,7 @@
 #include "esp_attr.h"
 #include "esp_timer.h"
 
-static inline void swd_clock_cycle(void)
+FORCE_INLINE_ATTR void swd_clock_cycle(void)
 {
     GPIO.out1_w1tc.val = DAP_MASK_SWCLK;
     dap_delay_half_period();
@@ -15,7 +15,7 @@ static inline void swd_clock_cycle(void)
 /* IRAM-resident Bank-1 GPIO SWD bit helpers.
  * Writing a 0-bit clears SWDIO and SWCLK in a single out1_w1tc register write,
  * keeping full half-period setup time before the rising SWCLK sample edge. */
-static inline void swd_write_bit_fast(uint32_t bit)
+FORCE_INLINE_ATTR void swd_write_bit_fast(uint32_t bit)
 {
     if (bit) {
         GPIO.out1_w1ts.val = DAP_MASK_SWDIO;
@@ -28,7 +28,7 @@ static inline void swd_write_bit_fast(uint32_t bit)
     dap_delay_half_period();
 }
 
-static inline uint32_t swd_read_bit_fast(void)
+FORCE_INLINE_ATTR uint32_t swd_read_bit_fast(void)
 {
     GPIO.out1_w1tc.val = DAP_MASK_SWCLK;
     dap_delay_half_period();
@@ -38,24 +38,24 @@ static inline uint32_t swd_read_bit_fast(void)
     return bit;
 }
 
-static inline void swd_write_bit(uint32_t bit)
+FORCE_INLINE_ATTR void swd_write_bit(uint32_t bit)
 {
     swd_write_bit_fast(bit & 1U);
 }
 
-static inline uint32_t swd_read_bit(void)
+FORCE_INLINE_ATTR uint32_t swd_read_bit(void)
 {
     return swd_read_bit_fast();
 }
 
-static inline void swd_turnaround(const dap_transfer_config_t *cfg)
+FORCE_INLINE_ATTR void swd_turnaround(const dap_transfer_config_t *cfg)
 {
     for (uint32_t i = 0; i < cfg->turnaround_cycles; i++) {
         swd_clock_cycle();
     }
 }
 
-static inline void swd_drive_idle(void)
+FORCE_INLINE_ATTR void swd_drive_idle(void)
 {
     dap_swdio_out_en();
     dap_swdio_set();

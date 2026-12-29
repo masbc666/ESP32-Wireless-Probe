@@ -11,6 +11,7 @@ typedef void (*dap_queue_resp_cb_t)(const uint8_t *resp, uint16_t resp_len,
                                     uint8_t seq, uint8_t gen, void *ctx);
 
 void dap_protocol_init(void);
+void dap_protocol_set_info(const char *serial_str, uint16_t packet_size);
 void dap_protocol_disable_port(void);
 void dap_protocol_abort_transfer(void);
 void dap_protocol_clear_abort(void);

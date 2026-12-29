@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "dap_defs.h"
+#include "esp_attr.h"
 #include "esp_cpu.h"
 #include "rx_board.h"
 #include "soc/gpio_struct.h"
@@ -45,7 +46,7 @@ uint8_t dap_gpio_read_swj_pins(uint8_t active_port);
 void dap_gpio_write_swj_pins(uint8_t active_port, uint8_t value, uint8_t select);
 void dap_gpio_reset_target(void);
 
-static inline void dap_delay_half_period(void)
+FORCE_INLINE_ATTR void dap_delay_half_period(void)
 {
     if (g_dap_fast_clock) {
         __asm__ __volatile__("nop; nop; nop; nop;");
@@ -57,11 +58,11 @@ static inline void dap_delay_half_period(void)
 }
 
 /* Fast Bank-1 SWD Ops */
-static inline void dap_swclk_set(void)       { GPIO.out1_w1ts.val = DAP_MASK_SWCLK; }
-static inline void dap_swclk_clr(void)       { GPIO.out1_w1tc.val = DAP_MASK_SWCLK; }
-static inline void dap_swdio_set(void)       { GPIO.out1_w1ts.val = DAP_MASK_SWDIO; }
-static inline void dap_swdio_clr(void)       { GPIO.out1_w1tc.val = DAP_MASK_SWDIO; }
-static inline void dap_swdio_write(uint32_t b)
+FORCE_INLINE_ATTR void dap_swclk_set(void)       { GPIO.out1_w1ts.val = DAP_MASK_SWCLK; }
+FORCE_INLINE_ATTR void dap_swclk_clr(void)       { GPIO.out1_w1tc.val = DAP_MASK_SWCLK; }
+FORCE_INLINE_ATTR void dap_swdio_set(void)       { GPIO.out1_w1ts.val = DAP_MASK_SWDIO; }
+FORCE_INLINE_ATTR void dap_swdio_clr(void)       { GPIO.out1_w1tc.val = DAP_MASK_SWDIO; }
+FORCE_INLINE_ATTR void dap_swdio_write(uint32_t b)
 {
     if (b & 1U) {
         GPIO.out1_w1ts.val = DAP_MASK_SWDIO;
@@ -69,14 +70,14 @@ static inline void dap_swdio_write(uint32_t b)
         GPIO.out1_w1tc.val = DAP_MASK_SWDIO;
     }
 }
-static inline uint32_t dap_swdio_read(void)  { return (GPIO.in1.val & DAP_MASK_SWDIO) ? 1U : 0U; }
-static inline void dap_swdio_out_en(void)    { GPIO.enable1_w1ts.val = DAP_MASK_SWDIO; }
-static inline void dap_swdio_out_dis(void)   { GPIO.enable1_w1tc.val = DAP_MASK_SWDIO; }
+FORCE_INLINE_ATTR uint32_t dap_swdio_read(void)  { return (GPIO.in1.val & DAP_MASK_SWDIO) ? 1U : 0U; }
+FORCE_INLINE_ATTR void dap_swdio_out_en(void)    { GPIO.enable1_w1ts.val = DAP_MASK_SWDIO; }
+FORCE_INLINE_ATTR void dap_swdio_out_dis(void)   { GPIO.enable1_w1tc.val = DAP_MASK_SWDIO; }
 
 /* Fast Bank-1 JTAG Ops */
-static inline void dap_tck_set(void)         { GPIO.out1_w1ts.val = DAP_MASK_TCK; }
-static inline void dap_tck_clr(void)         { GPIO.out1_w1tc.val = DAP_MASK_TCK; }
-static inline void dap_tms_write(uint32_t b)
+FORCE_INLINE_ATTR void dap_tck_set(void)         { GPIO.out1_w1ts.val = DAP_MASK_TCK; }
+FORCE_INLINE_ATTR void dap_tck_clr(void)         { GPIO.out1_w1tc.val = DAP_MASK_TCK; }
+FORCE_INLINE_ATTR void dap_tms_write(uint32_t b)
 {
     if (b & 1U) {
         GPIO.out1_w1ts.val = DAP_MASK_TMS;
@@ -84,7 +85,7 @@ static inline void dap_tms_write(uint32_t b)
         GPIO.out1_w1tc.val = DAP_MASK_TMS;
     }
 }
-static inline void dap_tdi_write(uint32_t b)
+FORCE_INLINE_ATTR void dap_tdi_write(uint32_t b)
 {
     if (b & 1U) {
         GPIO.out1_w1ts.val = DAP_MASK_TDI;
@@ -92,8 +93,8 @@ static inline void dap_tdi_write(uint32_t b)
         GPIO.out1_w1tc.val = DAP_MASK_TDI;
     }
 }
-static inline uint32_t dap_tdo_read(void)    { return (GPIO.in1.val & DAP_MASK_TDO) ? 1U : 0U; }
-static inline void dap_trst_write(uint32_t b)
+FORCE_INLINE_ATTR uint32_t dap_tdo_read(void)    { return (GPIO.in1.val & DAP_MASK_TDO) ? 1U : 0U; }
+FORCE_INLINE_ATTR void dap_trst_write(uint32_t b)
 {
     if (b & 1U) {
         GPIO.out1_w1ts.val = DAP_MASK_TRST;

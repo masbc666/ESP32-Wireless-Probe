@@ -9,7 +9,7 @@
 /* IRAM-resident merged Bank-1 GPIO JTAG clock helper.
  * Drives TMS, TDI, and falling TCK in at most 2 register writes (1 when TMS=TDI=0),
  * samples TDO after the low half-period, then drives TCK high. */
-static inline uint32_t jtag_cycle_fast(uint32_t tms, uint32_t tdi)
+FORCE_INLINE_ATTR uint32_t jtag_cycle_fast(uint32_t tms, uint32_t tdi)
 {
     const uint32_t set_m = (tms ? DAP_MASK_TMS : 0U) | (tdi ? DAP_MASK_TDI : 0U);
     const uint32_t clr_m = DAP_MASK_TCK | (tms ? 0U : DAP_MASK_TMS) | (tdi ? 0U : DAP_MASK_TDI);

@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "esp_attr.h"
 #include "esp_check.h"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -14,6 +15,7 @@
 #include "esp_wifi.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 #include "wl_proto.h"
 
@@ -64,6 +66,7 @@ typedef struct {
     TickType_t sent_tick;
     uint8_t retries;
     uint8_t ack_requested;
+    uint8_t busy_backpressure;
     uint8_t payload[WL_MAX_PAYLOAD_LEN];
 } wl_cdc_slot_t;
 
@@ -100,6 +103,10 @@ static uint32_t s_seen_cb_ok;
 static uint32_t s_seen_cb_fail;
 static volatile bool s_local_dap_fast_clk = true;
 static volatile uint16_t s_local_dap_pkt_size = 1024U;
+#define WL_RTC_BOOT_MAGIC         0x574C4254U
+RTC_NOINIT_ATTR static uint32_t s_rtc_boot_magic;
+RTC_NOINIT_ATTR static uint8_t s_rtc_boot_seq;
+
 static uint8_t s_local_boot_id = 1U;
 static volatile uint8_t s_peer_boot_id;
 static wl_stats_t s_stats;
@@ -719,7 +726,6 @@ esp_err_t wl_init(wl_role_t role, const wl_callbacks_t *cbs)
     }
     s_cdc_tx_gen = (uint8_t)((esp_random() & 0xFEU) | 1U);
     s_cdc_ctrl_tx_seq = (uint8_t)esp_random();
-    s_local_boot_id = (uint8_t)((esp_random() % 15U) + 1U);
     s_peer_boot_id = 0U;
     s_cdc_tx_session_synced = false;
     s_cdc_win_count = 0U;
@@ -750,6 +756,26 @@ esp_err_t wl_init(wl_role_t role, const wl_callbacks_t *cbs)
     if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
         return ret;
     }
+
+    /* Persist monotonic 1..15 boot_id in NVS (RTC_NOINIT fallback) so EN/CHIP_PU,
+     * software reset, and rapid power-cycles all have 0% collision. */
+    uint8_t next_boot = (s_rtc_boot_magic == WL_RTC_BOOT_MAGIC &&
+                         s_rtc_boot_seq >= 1U && s_rtc_boot_seq <= 15U)
+                            ? (uint8_t)((s_rtc_boot_seq % 15U) + 1U)
+                            : (uint8_t)((esp_random() % 15U) + 1U);
+    nvs_handle_t nh = 0;
+    if (nvs_open("wl_cfg", NVS_READWRITE, &nh) == ESP_OK) {
+        uint8_t saved = 0U;
+        if (nvs_get_u8(nh, "boot_id", &saved) == ESP_OK && saved >= 1U && saved <= 15U) {
+            next_boot = (uint8_t)((saved % 15U) + 1U);
+        }
+        (void)nvs_set_u8(nh, "boot_id", next_boot);
+        (void)nvs_commit(nh);
+        nvs_close(nh);
+    }
+    s_rtc_boot_seq = next_boot;
+    s_rtc_boot_magic = WL_RTC_BOOT_MAGIC;
+    s_local_boot_id = next_boot;
 
     ret = esp_netif_init();
     if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
@@ -1378,9 +1404,15 @@ static bool cdc_drain_acks(TickType_t wait_ticks)
                 need_retx = false;
             }
         } else if (item.code == WL_ACK_NACK_CRC || item.code == WL_ACK_NACK_FRAME) {
+            s_cdc_win[0].busy_backpressure = 0U;
             need_retx = true;
-        } else if (item.code == WL_ACK_NACK_BUSY && item.credits > 0U) {
-            need_retx = true;
+        } else if (item.code == WL_ACK_NACK_BUSY) {
+            s_cdc_win[0].busy_backpressure = 1U;
+            if (item.credits > 0U) {
+                need_retx = true;
+            } else {
+                s_cdc_win[0].sent_tick = xTaskGetTickCount();
+            }
         }
     } while (xQueueReceive(s_cdc_ack_q, &item, 0) == pdTRUE);
     return need_retx;
@@ -1391,7 +1423,10 @@ static void cdc_retransmit_window(void)
     if (s_cdc_win_count == 0U) {
         return;
     }
-    wl_rate_on_retry();
+    const bool backpressure = (s_cdc_win[0].busy_backpressure != 0U);
+    if (!backpressure) {
+        wl_rate_on_retry();
+    }
     const TickType_t now = xTaskGetTickCount();
     for (uint8_t i = 0; i < s_cdc_win_count; i++) {
         wl_cdc_slot_t *slot = &s_cdc_win[i];
@@ -1405,8 +1440,11 @@ static void cdc_retransmit_window(void)
             (void)send_espnow_task_retry(s_cdc_tx_frame, flen);
         }
         slot->ack_requested = req_ack ? 1U : 0U;
+        slot->busy_backpressure = 0U;
         slot->sent_tick = now;
-        slot->retries++;
+        if (!backpressure) {
+            slot->retries++;
+        }
         s_stats.tx_retry++;
     }
 }
@@ -1428,6 +1466,14 @@ static TickType_t cdc_current_rto_ticks(uint8_t retries)
         rto_ms = WL_CDC_RTO_MAX_MS;
     }
     return pdMS_TO_TICKS(rto_ms);
+}
+
+static TickType_t cdc_slot_rto_ticks(const wl_cdc_slot_t *slot)
+{
+    if (slot->busy_backpressure != 0U && s_peer_cdc_credits == 0U) {
+        return pdMS_TO_TICKS(120U);
+    }
+    return cdc_current_rto_ticks(slot->retries);
 }
 
 static uint8_t cdc_effective_win(void)
@@ -1463,7 +1509,7 @@ static esp_err_t cdc_flush_locked(uint32_t timeout_ms)
             s_stats.tx_fail++;
             return ESP_ERR_TIMEOUT;
         }
-        const TickType_t rto_ticks = cdc_current_rto_ticks(s_cdc_win[0].retries);
+        const TickType_t rto_ticks = cdc_slot_rto_ticks(&s_cdc_win[0]);
         const TickType_t elapsed = now - s_cdc_win[0].sent_tick;
         TickType_t wait_t = (elapsed >= rto_ticks) ? 0 : (rto_ticks - elapsed);
         if (wait_t > (TickType_t)rem_dl) {
@@ -1473,7 +1519,7 @@ static esp_err_t cdc_flush_locked(uint32_t timeout_ms)
         if (s_cdc_win_count == 0U) {
             break;
         }
-        const TickType_t rto_now = cdc_current_rto_ticks(s_cdc_win[0].retries);
+        const TickType_t rto_now = cdc_slot_rto_ticks(&s_cdc_win[0]);
         if (need_retx || (TickType_t)(xTaskGetTickCount() - s_cdc_win[0].sent_tick) >= rto_now) {
             cdc_retransmit_window();
         }
@@ -1526,7 +1572,7 @@ esp_err_t wl_cdc_send_data(const uint8_t *data, uint16_t len, uint32_t timeout_m
             xSemaphoreGive(s_cdc_tx_mux);
             return ESP_ERR_TIMEOUT;
         }
-        const TickType_t rto_ticks = cdc_current_rto_ticks(s_cdc_win[0].retries);
+        const TickType_t rto_ticks = cdc_slot_rto_ticks(&s_cdc_win[0]);
         const TickType_t elapsed = now - s_cdc_win[0].sent_tick;
         TickType_t wait_t = (elapsed >= rto_ticks) ? 0 : (rto_ticks - elapsed);
         if (wait_t > (TickType_t)rem_dl) {
@@ -1534,7 +1580,7 @@ esp_err_t wl_cdc_send_data(const uint8_t *data, uint16_t len, uint32_t timeout_m
         }
         need_retx = cdc_drain_acks(wait_t);
         if (s_cdc_win_count > 0U) {
-            const TickType_t rto_now = cdc_current_rto_ticks(s_cdc_win[0].retries);
+            const TickType_t rto_now = cdc_slot_rto_ticks(&s_cdc_win[0]);
             if (need_retx || (TickType_t)(xTaskGetTickCount() - s_cdc_win[0].sent_tick) >= rto_now) {
                 cdc_retransmit_window();
             }
@@ -1546,6 +1592,7 @@ esp_err_t wl_cdc_send_data(const uint8_t *data, uint16_t len, uint32_t timeout_m
     slot->seq = seq;
     slot->payload_len = len;
     slot->retries = 0U;
+    slot->busy_backpressure = 0U;
     memcpy(slot->payload, data, len);
 
     const uint8_t eff_win = cdc_effective_win();

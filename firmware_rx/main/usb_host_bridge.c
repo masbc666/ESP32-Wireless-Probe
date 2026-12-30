@@ -422,14 +422,14 @@ static void handle_ctrl_evt(const ctrl_evt_t *evt)
         memcpy(&s_cached_lc, evt->payload, sizeof(s_cached_lc));
         s_have_lc = true;
         /* Deduplicate redundant LINE_CODING sent by host drivers (e.g. Windows usbser.sys) */
-        if (s_dev_hdl && s_applied_lc_valid &&
+        if (s_dev_hdl && s_enabled && s_applied_lc_valid &&
             memcmp(&s_cached_lc, &s_applied_lc, sizeof(s_cached_lc)) == 0) {
             return;
         }
         ESP_LOGI(TAG, "[CDC_RX_CTRL] LINE_CODING baud=%lu stop=%u parity=%u bits=%u",
                  (unsigned long)s_cached_lc.baud_rate, s_cached_lc.stop_bits,
                  s_cached_lc.parity, s_cached_lc.data_bits);
-        if (s_dev_hdl) {
+        if (s_dev_hdl && s_enabled) {
             /* Drain pending downlink bytes BEFORE changing baud rate (barrier semantics) */
             uint8_t tmp[256];
             size_t n;
@@ -457,14 +457,14 @@ static void handle_ctrl_evt(const ctrl_evt_t *evt)
     } else if (evt->cmd == WL_CDC_CTRL_LINE_STATE && evt->len >= sizeof(probe_line_state_t)) {
         memcpy(&s_cached_ls, evt->payload, sizeof(s_cached_ls));
         s_have_ls = true;
-        if (s_dev_hdl && s_applied_ls_valid &&
+        if (s_dev_hdl && s_enabled && s_applied_ls_valid &&
             s_cached_ls.dtr == s_applied_ls.dtr &&
             s_cached_ls.rts == s_applied_ls.rts) {
             return;
         }
         ESP_LOGI(TAG, "[CDC_RX_CTRL] LINE_STATE dtr=%u rts=%u",
                  s_cached_ls.dtr, s_cached_ls.rts);
-        if (s_dev_hdl) {
+        if (s_dev_hdl && s_enabled) {
             const esp_err_t err = cdc_acm_host_set_control_line_state(
                 s_dev_hdl, s_cached_ls.dtr != 0U, s_cached_ls.rts != 0U);
             if (err != ESP_OK) {
@@ -478,7 +478,7 @@ static void handle_ctrl_evt(const ctrl_evt_t *evt)
     } else if (evt->cmd == WL_CDC_CTRL_SEND_BREAK && evt->len >= 2U) {
         const uint16_t dur = (uint16_t)evt->payload[0] | ((uint16_t)evt->payload[1] << 8);
         ESP_LOGI(TAG, "[CDC_RX_CTRL] SEND_BREAK ms=%u", dur);
-        if (s_dev_hdl) {
+        if (s_dev_hdl && s_enabled) {
             const esp_err_t err = cdc_acm_host_send_break(s_dev_hdl, dur ? dur : 100);
             if (err != ESP_OK) {
                 ESP_LOGW(TAG, "send_break(%u) failed: %s", dur, esp_err_to_name(err));

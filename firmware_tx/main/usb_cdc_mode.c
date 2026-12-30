@@ -44,14 +44,81 @@ typedef struct {
 
 static char s_serial_str[13] = "000000000000";
 
+/* Same layout as CherryUSB's 66-byte CDC_ACM_DESCRIPTOR_INIT, except IAD iFunction = str_idx */
+#define ISP_CDC_ACM_DESCRIPTOR_INIT(bFirstInterface, int_ep, out_ep, in_ep, wMaxPacketSize, str_idx) \
+    /* Interface Associate */                                                                        \
+    0x08,                                                  /* bLength */                             \
+    USB_DESCRIPTOR_TYPE_INTERFACE_ASSOCIATION,             /* bDescriptorType */                     \
+    bFirstInterface,                                       /* bFirstInterface */                     \
+    0x02,                                                  /* bInterfaceCount */                     \
+    USB_DEVICE_CLASS_CDC,                                  /* bFunctionClass */                      \
+    CDC_ABSTRACT_CONTROL_MODEL,                            /* bFunctionSubClass */                   \
+    CDC_COMMON_PROTOCOL_NONE,                              /* bFunctionProtocol */                   \
+    str_idx,                                               /* iFunction */                           \
+    0x09,                                                  /* bLength */                             \
+    USB_DESCRIPTOR_TYPE_INTERFACE,                         /* bDescriptorType */                     \
+    bFirstInterface,                                       /* bInterfaceNumber */                    \
+    0x00,                                                  /* bAlternateSetting */                   \
+    0x01,                                                  /* bNumEndpoints */                       \
+    USB_DEVICE_CLASS_CDC,                                  /* bInterfaceClass */                     \
+    CDC_ABSTRACT_CONTROL_MODEL,                            /* bInterfaceSubClass */                  \
+    CDC_COMMON_PROTOCOL_NONE,                              /* bInterfaceProtocol */                  \
+    str_idx,                                               /* iInterface */                          \
+    0x05,                                                  /* bLength */                             \
+    CDC_CS_INTERFACE,                                      /* bDescriptorType */                     \
+    CDC_FUNC_DESC_HEADER,                                  /* bDescriptorSubtype */                  \
+    WBVAL(CDC_V1_10),                                      /* bcdCDC */                              \
+    0x05,                                                  /* bLength */                             \
+    CDC_CS_INTERFACE,                                      /* bDescriptorType */                     \
+    CDC_FUNC_DESC_CALL_MANAGEMENT,                         /* bDescriptorSubtype */                  \
+    0x00,                                                  /* bmCapabilities */                      \
+    (uint8_t)(bFirstInterface + 1),                        /* bDataInterface */                      \
+    0x04,                                                  /* bLength */                             \
+    CDC_CS_INTERFACE,                                      /* bDescriptorType */                     \
+    CDC_FUNC_DESC_ABSTRACT_CONTROL_MANAGEMENT,             /* bDescriptorSubtype */                  \
+    0x02,                                                  /* bmCapabilities */                      \
+    0x05,                                                  /* bLength */                             \
+    CDC_CS_INTERFACE,                                      /* bDescriptorType */                     \
+    CDC_FUNC_DESC_UNION,                                   /* bDescriptorSubtype */                  \
+    bFirstInterface,                                       /* bMasterInterface */                    \
+    (uint8_t)(bFirstInterface + 1),                        /* bSlaveInterface0 */                    \
+    0x07,                                                  /* bLength */                             \
+    USB_DESCRIPTOR_TYPE_ENDPOINT,                          /* bDescriptorType */                     \
+    int_ep,                                                /* bEndpointAddress */                    \
+    0x03,                                                  /* bmAttributes */                        \
+    0x08, 0x00,                                            /* wMaxPacketSize */                      \
+    0x0a,                                                  /* bInterval */                           \
+    0x09,                                                  /* bLength */                             \
+    USB_DESCRIPTOR_TYPE_INTERFACE,                         /* bDescriptorType */                     \
+    (uint8_t)(bFirstInterface + 1),                        /* bInterfaceNumber */                    \
+    0x00,                                                  /* bAlternateSetting */                   \
+    0x02,                                                  /* bNumEndpoints */                       \
+    CDC_DATA_INTERFACE_CLASS,                              /* bInterfaceClass */                     \
+    0x00,                                                  /* bInterfaceSubClass */                  \
+    0x00,                                                  /* bInterfaceProtocol */                  \
+    0x00,                                                  /* iInterface */                          \
+    0x07,                                                  /* bLength */                             \
+    USB_DESCRIPTOR_TYPE_ENDPOINT,                          /* bDescriptorType */                     \
+    out_ep,                                                /* bEndpointAddress */                    \
+    0x02,                                                  /* bmAttributes */                        \
+    WBVAL(wMaxPacketSize),                                 /* wMaxPacketSize */                      \
+    0x00,                                                  /* bInterval */                           \
+    0x07,                                                  /* bLength */                             \
+    USB_DESCRIPTOR_TYPE_ENDPOINT,                          /* bDescriptorType */                     \
+    in_ep,                                                 /* bEndpointAddress */                    \
+    0x02,                                                  /* bmAttributes */                        \
+    WBVAL(wMaxPacketSize),                                 /* wMaxPacketSize */                      \
+    0x00                                                   /* bInterval */
+
 static const uint8_t s_dev_desc[] = {
-    USB_DEVICE_DESCRIPTOR_INIT(USB_2_0, 0xEF, 0x02, 0x01, USBD_CDC_VID, USBD_CDC_PID, 0x0100, 0x01),
+    USB_DEVICE_DESCRIPTOR_INIT(USB_2_0, 0xEF, 0x02, 0x01, USBD_CDC_VID, USBD_CDC_PID, 0x0101, 0x01),
 };
 
 static const uint8_t s_cfg_desc[] = {
     USB_CONFIG_DESCRIPTOR_INIT(USBD_CDC_CONFIG_SIZE, 0x02, 0x01, USB_CONFIG_BUS_POWERED, 500),
-    CDC_ACM_DESCRIPTOR_INIT(0x00, CDC_INT_EP, CDC_OUT_EP, CDC_IN_EP, CDC_MAX_MPS, 0x04),
+    ISP_CDC_ACM_DESCRIPTOR_INIT(0x00, CDC_INT_EP, CDC_OUT_EP, CDC_IN_EP, CDC_MAX_MPS, 0x04),
 };
+_Static_assert(sizeof(s_cfg_desc) == USBD_CDC_CONFIG_SIZE, "CDC config descriptor size mismatch");
 
 static const uint8_t s_qual_desc[] = {
     USB_DEVICE_QUALIFIER_DESCRIPTOR_INIT(USB_2_0, 0xEF, 0x02, 0x01, 0x01),
@@ -60,9 +127,9 @@ static const uint8_t s_qual_desc[] = {
 static const char *s_str_descs[] = {
     (const char[]){0x09, 0x04},
     "ESPWirelessProbe",
-    "ESPWireless CDC",
+    "ESPWirelessProbe ISP",
     s_serial_str,
-    "ESPWireless ISP Port",
+    "ESPWirelessProbe ISP",
 };
 
 static const uint8_t *dev_desc_cb(uint8_t speed) { (void)speed; return s_dev_desc; }

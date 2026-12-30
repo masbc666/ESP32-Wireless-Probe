@@ -9,7 +9,7 @@ extern "C" {
 
 #define DAP_FW_VERSION              "3.3.0-wp"
 #define DAP_VENDOR_NAME             "ESPWirelessProbe"
-#define DAP_PRODUCT_NAME            "ESP32S3 Wireless DAP"
+#define DAP_PRODUCT_NAME            "ESPWirelessProbe DAP&JTAG"
 
 #define DAP_PACKET_SIZE             1024U
 #define DAP_USB_EP_MPS              64U

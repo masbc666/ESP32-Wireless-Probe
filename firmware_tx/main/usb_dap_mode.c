@@ -20,7 +20,7 @@ static const char *TAG = "usb_dap";
 #define DAP_OUT_EP                     0x02U
 #define USBD_VID                       0x0D28U
 #define USBD_PID                       0x0204U
-#define USBD_BCD_DEVICE                0x0103U
+#define USBD_BCD_DEVICE                0x0104U
 #define USBD_MAX_POWER                 500U
 #define USB_CONFIG_SIZE                (9 + 9 + 7 + 7)
 #define USBD_MSOS_VENDOR_CODE          0x20U

@@ -13,8 +13,8 @@
 - **USB ISP 串口透传**：接收端 USB Host 支持 `CDC-ACM / CH34x / CP210x / FTDI / USB HUB`（自动忽略非串口设备并按优先级选口），同步透传串口数据、波特率与 `DTR / RTS` 自动下载控制信号。
 - **高速抗干扰无线链路**：基于 ESP-NOW v2（`1440 B` MTU），支持发射端与接收端双向 5 档 PHY 速率自适应调整（最高 **`HT20 MCS7-72.2M`**，弱信号/强干扰下自动降档保通），CDC 支持 `W=4` 滑动窗口与动态退避。
 - **本地触控切换**：发射机采用 **鱼鹰光电 1.47" IPS `172×320` 触控屏幕（BTB 接口版本，ST7789 + CST816D）** + **LVGL 9.6.0**，大按键一键切换互斥模式（设置自动保存到 NVS）：
-  - `DAP/JTAG`：`0x0D28:0x0204`（WinUSB）
-  - `USB ISP`：`0x303A:0x8301`（CDC-ACM，Windows 原生 `usbser.sys`）
+  - `DAP/JTAG`：`0x0D28:0x0204`（`ESPWirelessProbe DAP&JTAG`，WinUSB）
+  - `USB ISP`：`0x303A:0x8301`（`ESPWirelessProbe ISP`，CDC-ACM，Windows 原生 `usbser.sys`）
 
 ## 目录结构
 
@@ -26,6 +26,7 @@
 ├── firmware_tx/           # 发射机 (CherryUSB + LCD/Touch + LVGL 9.6)
 ├── firmware_rx/           # 接收机 (SWD/JTAG 引擎 + USB Host 透传)
 ├── hardware/              # 原理图 PDF 与 Layout
+├── scripts/               # Windows 端口与设备显示名一键设置脚本
 └── docs/                  # 架构设计与测试基准报告
 ```
 
@@ -109,6 +110,15 @@ openocd -f interface/cmsis-dap.cfg -c "transport select jtag" -f target/esp32s3.
 # 无线串口烧录（将 <CDC_PORT> 替换为发射机枚举出的虚拟串口）
 python -m esptool -p <CDC_PORT> -b 1500000 chip-id
 ```
+
+### Windows 设备显示名一键设置（可选）
+
+Windows 内置 `usbser.inf` 默认会将所有 CDC-ACM 串口显示为 `USB 串行设备 (COMx)`，且早期缓存的 WinUSB 设备可能保留旧名。在两种模式下各接入电脑一次后，双击运行 [scripts/win_rename_isp_port.bat](scripts/win_rename_isp_port.bat)（或在管理员 PowerShell 中运行 `scripts\win_rename_isp_port.ps1`），即可在设备管理器与串口工具中统一显示为：
+
+- `ESPWirelessProbe ISP (COMx)`（`VID_303A&PID_8301`）
+- `ESPWirelessProbe DAP&JTAG`（`VID_0D28&PID_0204`，严格按 USB 描述符匹配本机探针，不影响其他 DAPLink）
+
+脚本支持 `-Check`（只读检查，无需管理员权限）与 `-Restore`（恢复默认显示名）。
 
 ## 文档
 

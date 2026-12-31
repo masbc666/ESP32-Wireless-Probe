@@ -1,5 +1,6 @@
 param(
     [string]$Name = "ESPWirelessProbe ISP",
+    [string]$DapName = "ESPWirelessProbe DAP&JTAG",
     [switch]$Check,
     [switch]$Restore,
     [switch]$NoElevate
@@ -14,6 +15,7 @@ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 if (-not $Check -and -not $isAdmin -and -not $NoElevate) {
     $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-NoExit", "-File", "`"$PSCommandPath`"")
     if ($Name -ne "ESPWirelessProbe ISP") { $argList += @("-Name", "`"$Name`"") }
+    if ($DapName -ne "ESPWirelessProbe DAP&JTAG") { $argList += @("-DapName", "`"$DapName`"") }
     if ($Restore) { $argList += "-Restore" }
     Write-Host "Requesting Administrator privileges to update FriendlyName..."
     Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList $argList | Out-Null
@@ -26,7 +28,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 
-public static class IspPortSetupApi
+public static class ProbeSetupApi
 {
     public const int SPDRP_FRIENDLYNAME = 0x0000000C;
     public const int ERROR_NO_MORE_ITEMS = 259;
@@ -87,17 +89,16 @@ public static class IspPortSetupApi
     [DllImport("setupapi.dll", SetLastError = true)]
     public static extern bool SetupDiDestroyDeviceInfoList(IntPtr DeviceInfoSet);
 
-    public class PortEntry
+    public class DeviceEntry
     {
         public string InstanceId;
         public string CurrentFriendlyName;
     }
 
-    public static List<PortEntry> EnumUsbPorts(string prefix)
+    public static List<DeviceEntry> EnumUsbDevices(Guid classGuid, string prefix)
     {
-        var result = new List<PortEntry>();
-        var portsGuid = new Guid("4D36E978-E325-11CE-BFC1-08002BE10318");
-        IntPtr set = SetupDiGetClassDevsW(ref portsGuid, "USB", IntPtr.Zero, 0);
+        var result = new List<DeviceEntry>();
+        IntPtr set = SetupDiGetClassDevsW(ref classGuid, "USB", IntPtr.Zero, 0);
         if (set == new IntPtr(-1))
         {
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
@@ -133,7 +134,7 @@ public static class IspPortSetupApi
                 {
                     friendly = Encoding.Unicode.GetString(buf, 0, (int)req).TrimEnd('\0');
                 }
-                result.Add(new PortEntry { InstanceId = inst, CurrentFriendlyName = friendly });
+                result.Add(new DeviceEntry { InstanceId = inst, CurrentFriendlyName = friendly });
             }
         }
         finally
@@ -143,10 +144,9 @@ public static class IspPortSetupApi
         return result;
     }
 
-    public static void SetFriendlyName(string instanceId, string newFriendlyName)
+    public static void SetFriendlyName(Guid classGuid, string instanceId, string newFriendlyName)
     {
-        var portsGuid = new Guid("4D36E978-E325-11CE-BFC1-08002BE10318");
-        IntPtr set = SetupDiGetClassDevsW(ref portsGuid, "USB", IntPtr.Zero, 0);
+        IntPtr set = SetupDiGetClassDevsW(ref classGuid, "USB", IntPtr.Zero, 0);
         if (set == new IntPtr(-1))
         {
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
@@ -191,23 +191,23 @@ public static class IspPortSetupApi
 }
 "@
 
-$prefix = "USB\VID_303A&PID_8301"
-$ports = [IspPortSetupApi]::EnumUsbPorts($prefix)
+$foundAny = $false
 
-if ($ports.Count -eq 0) {
-    Write-Warning "No $prefix COM port found. Please switch TX to USB ISP mode and plug it into this PC once, then run this script again."
-    exit 1
-}
+# 1. USB ISP COM port (CDC-ACM, VID_303A&PID_8301)
+$portsGuid = [Guid]"4D36E978-E325-11CE-BFC1-08002BE10318"
+$ispPrefix = "USB\VID_303A&PID_8301"
+$ispPorts = [ProbeSetupApi]::EnumUsbDevices($portsGuid, $ispPrefix)
 
-foreach ($p in $ports) {
+foreach ($p in $ispPorts) {
     $regPath = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($p.InstanceId)\Device Parameters"
     $portName = (Get-ItemProperty -Path $regPath -Name "PortName" -ErrorAction SilentlyContinue).PortName
     if ([string]::IsNullOrWhiteSpace($portName)) {
         Write-Warning "Skipping $($p.InstanceId): PortName not found."
         continue
     }
+    $foundAny = $true
     $targetFriendly = if ($Restore) { "USB Serial Device ($portName)" } else { "$Name ($portName)" }
-    Write-Host "Found: $($p.InstanceId)"
+    Write-Host "[ISP] Found: $($p.InstanceId)"
     Write-Host "  Port:    $portName"
     Write-Host "  Current: $($p.CurrentFriendlyName)"
     Write-Host "  Target:  $targetFriendly"
@@ -218,12 +218,45 @@ foreach ($p in $ports) {
     if (-not $isAdmin) {
         throw "Administrator privileges are required to update FriendlyName."
     }
-    [IspPortSetupApi]::SetFriendlyName($p.InstanceId, $targetFriendly)
+    [ProbeSetupApi]::SetFriendlyName($portsGuid, $p.InstanceId, $targetFriendly)
     Write-Host "  Status:  UPDATED" -ForegroundColor Green
+}
+
+# 2. DAP&JTAG WinUSB device (VID_0D28&PID_0204, strictly filtered by USB descriptor)
+$winUsbGuid = [Guid]"88BAE032-5A81-49F0-BC3D-A4FF138216D6"
+$dapPrefix = "USB\VID_0D28&PID_0204"
+$allowedBusDescs = @("ESPWirelessProbe DAP&JTAG", "ESP32S3 Wireless DAP")
+$dapDevices = [ProbeSetupApi]::EnumUsbDevices($winUsbGuid, $dapPrefix)
+
+foreach ($d in $dapDevices) {
+    $busDesc = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName "DEVPKEY_Device_BusReportedDeviceDesc" -ErrorAction SilentlyContinue).Data
+    if ([string]::IsNullOrWhiteSpace($busDesc) -or ($allowedBusDescs -notcontains $busDesc)) {
+        continue
+    }
+    $foundAny = $true
+    $targetFriendly = if ($Restore) { $busDesc } else { $DapName }
+    Write-Host "[DAP] Found: $($d.InstanceId)"
+    Write-Host "  BusDesc: $busDesc"
+    Write-Host "  Current: $($d.CurrentFriendlyName)"
+    Write-Host "  Target:  $targetFriendly"
+
+    if ($Check) {
+        continue
+    }
+    if (-not $isAdmin) {
+        throw "Administrator privileges are required to update FriendlyName."
+    }
+    [ProbeSetupApi]::SetFriendlyName($winUsbGuid, $d.InstanceId, $targetFriendly)
+    Write-Host "  Status:  UPDATED" -ForegroundColor Green
+}
+
+if (-not $foundAny) {
+    Write-Warning "No matching ESPWirelessProbe ISP ($ispPrefix) or DAP&JTAG ($dapPrefix) device found. Please plug in the probe in USB ISP / DAP&JTAG mode once, then run this script again."
+    exit 1
 }
 
 if ($Check) {
     Write-Host "`n[Check mode] No registry changes were made."
 } else {
-    Write-Host "`nDone. Replug or refresh Device Manager to confirm the updated port name."
+    Write-Host "`nDone. Replug or refresh Device Manager to confirm the updated names."
 }

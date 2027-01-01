@@ -8,6 +8,13 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+foreach ($labelVal in @(@("Name", $Name), @("DapName", $DapName))) {
+    if ([string]::IsNullOrWhiteSpace($labelVal[1]) -or ($labelVal[1] -match '["\x00-\x1F]')) {
+        Write-Error "Invalid -$($labelVal[0]) value: quotes and control characters are not allowed."
+        exit 1
+    }
+}
+
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator
 )
@@ -30,6 +37,7 @@ using System.Text;
 
 public static class ProbeSetupApi
 {
+    public const int SPDRP_DEVICEDESC = 0x00000000;
     public const int SPDRP_FRIENDLYNAME = 0x0000000C;
     public const int ERROR_NO_MORE_ITEMS = 259;
 
@@ -93,6 +101,7 @@ public static class ProbeSetupApi
     {
         public string InstanceId;
         public string CurrentFriendlyName;
+        public string DeviceDesc;
     }
 
     public static List<DeviceEntry> EnumUsbDevices(Guid classGuid, string prefix)
@@ -134,7 +143,12 @@ public static class ProbeSetupApi
                 {
                     friendly = Encoding.Unicode.GetString(buf, 0, (int)req).TrimEnd('\0');
                 }
-                result.Add(new DeviceEntry { InstanceId = inst, CurrentFriendlyName = friendly });
+                string devDesc = "";
+                if (SetupDiGetDeviceRegistryPropertyW(set, ref data, (uint)SPDRP_DEVICEDESC, out regType, buf, (uint)buf.Length, out req) && req >= 2)
+                {
+                    devDesc = Encoding.Unicode.GetString(buf, 0, (int)req).TrimEnd('\0');
+                }
+                result.Add(new DeviceEntry { InstanceId = inst, CurrentFriendlyName = friendly, DeviceDesc = devDesc });
             }
         }
         finally
@@ -206,7 +220,8 @@ foreach ($p in $ispPorts) {
         continue
     }
     $foundAny = $true
-    $targetFriendly = if ($Restore) { "USB Serial Device ($portName)" } else { "$Name ($portName)" }
+    $baseDesc = if (-not [string]::IsNullOrWhiteSpace($p.DeviceDesc)) { $p.DeviceDesc } else { "USB Serial Device" }
+    $targetFriendly = if ($Restore) { "$baseDesc ($portName)" } else { "$Name ($portName)" }
     Write-Host "[ISP] Found: $($p.InstanceId)"
     Write-Host "  Port:    $portName"
     Write-Host "  Current: $($p.CurrentFriendlyName)"
@@ -225,7 +240,7 @@ foreach ($p in $ispPorts) {
 # 2. DAP&JTAG WinUSB device (VID_0D28&PID_0204, strictly filtered by USB descriptor)
 $winUsbGuid = [Guid]"88BAE032-5A81-49F0-BC3D-A4FF138216D6"
 $dapPrefix = "USB\VID_0D28&PID_0204"
-$allowedBusDescs = @("ESPWirelessProbe DAP&JTAG", "ESP32S3 Wireless DAP")
+$allowedBusDescs = @("ESPWirelessProbe CMSIS-DAP & JTAG", "ESPWirelessProbe DAP&JTAG", "ESP32S3 Wireless DAP")
 $dapDevices = [ProbeSetupApi]::EnumUsbDevices($winUsbGuid, $dapPrefix)
 
 foreach ($d in $dapDevices) {

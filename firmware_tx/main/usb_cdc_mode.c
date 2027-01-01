@@ -25,7 +25,7 @@ static const char *TAG = "usb_cdc";
 #define USBD_CDC_PID           0x8301U
 #define USBD_CDC_CONFIG_SIZE   (9 + CDC_ACM_DESCRIPTOR_LEN)
 
-#define CDC_SB_SIZE            24576U  /* 24 KiB absorbs Go-Back-N W=4 bursts (17 credits) */
+#define CDC_SB_SIZE            24576U  /* 24 KiB buffer (17 credits) */
 #define CDC_OUT_PAUSE_THRESH   2048U   /* NAK backpressure threshold on FS OUT endpoint */
 #define CDC_CREDIT_UNIT        1440U   /* Matches WL_MAX_PAYLOAD_LEN */
 

@@ -447,7 +447,6 @@ static uint16_t cmd_transfer(const uint8_t *req, uint16_t req_len, uint8_t *resp
     uint8_t req_cnt = req[2];
     uint8_t resp_cnt = 0;
     uint8_t resp_val = 0;
-    s_transfer_abort = false;
 
     resp[0] = ID_DAP_Transfer;
     if (s_active_port == DAP_PORT_DISABLED) {
@@ -485,11 +484,7 @@ static uint16_t cmd_transfer(const uint8_t *req, uint16_t req_len, uint8_t *resp
                        ((req[in] & DAP_TRANSFER_RnW) != 0U) &&
                        is_pipelined_read(req[in]) &&
                        !(req[in] & (DAP_TRANSFER_MATCH_VALUE | DAP_TRANSFER_TIMESTAMP))) {
-                /* Pipeline consecutive normal AP reads (and DPACC reads on JTAG-DP),
-                 * yielding N+1 bus transfers instead of 2N. ARM ADIv5 returns the result
-                 * of the previous pipelined read on each subsequent read, finished by
-                 * a final DP_RDBUFF read. Require (out + 8U) bytes free so both the
-                 * current word and trailing RDBUFF word fit cleanly. */
+                /* Pipelined consecutive reads: N reads followed by trailing DP_RDBUFF (require out + 8B free) */
                 ack = transfer_retry(rv, &data, &ts);
                 if (ack != DAP_TRANSFER_OK) {
                     resp_val = ack;
@@ -595,7 +590,6 @@ static uint16_t cmd_transfer_block(const uint8_t *req, uint16_t req_len, uint8_t
     uint16_t out = 4U;
     uint16_t resp_cnt = 0;
     uint8_t resp_val = 0;
-    s_transfer_abort = false;
 
     resp[0] = ID_DAP_TransferBlock;
     if (s_active_port == DAP_PORT_DISABLED) {
@@ -740,7 +734,14 @@ static uint16_t process_one(const uint8_t *req, uint16_t req_len, uint8_t *resp,
             resp[1] = DAP_ERROR;
             return 2U;
         }
-        esp_rom_delay_us((uint16_t)req[1] | ((uint16_t)req[2] << 8));
+        {
+            uint32_t rem_us = (uint16_t)req[1] | ((uint16_t)req[2] << 8);
+            while (rem_us > 0U && !s_transfer_abort) {
+                const uint32_t step = (rem_us > 200U) ? 200U : rem_us;
+                esp_rom_delay_us(step);
+                rem_us -= step;
+            }
+        }
         resp[0] = ID_DAP_Delay;
         resp[1] = DAP_OK;
         *consumed = 3U;
@@ -855,7 +856,7 @@ uint16_t dap_protocol_execute(const uint8_t *request, uint16_t request_len, uint
     uint16_t out = 2U;
     uint8_t count = request[1];
     uint8_t executed = 0U;
-    while ((count-- != 0U) && in < request_len && out < DAP_PACKET_SIZE) {
+    while ((count-- != 0U) && !s_transfer_abort && in < request_len && out < DAP_PACKET_SIZE) {
         uint16_t consumed = 0;
         const uint16_t rem_cap = (uint16_t)(DAP_PACKET_SIZE - out);
         const uint16_t written = process_one(&request[in], (uint16_t)(request_len - in),
@@ -895,6 +896,14 @@ void dap_protocol_queue_flush(dap_queue_resp_cb_t cb, void *ctx)
     static uint8_t q_resp[DAP_PACKET_SIZE];
     const uint8_t count = s_q_count;
     for (uint8_t i = 0; i < count; i++) {
+        if (s_transfer_abort) {
+            if (cb) {
+                q_resp[0] = (s_q_items[i].len > 0U) ? s_q_items[i].data[0] : 0U;
+                q_resp[1] = 0U;
+                cb(q_resp, 2U, s_q_items[i].seq, s_q_items[i].gen, ctx);
+            }
+            continue;
+        }
         const uint16_t rlen = dap_protocol_execute(s_q_items[i].data, s_q_items[i].len, q_resp);
         if (cb && rlen > 0U) {
             cb(q_resp, rlen, s_q_items[i].seq, s_q_items[i].gen, ctx);

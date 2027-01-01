@@ -20,9 +20,10 @@
 
 ```text
 ├── components/
-│   ├── board_config/      # 引脚定义与共享类型
-│   ├── dap_common/        # CMSIS-DAP v2 常量与包长解析
-│   └── wireless_link/     # ESP-NOW v2 多通道协议栈与配对 Kconfig
+│   ├── connection_config.h # 无线配对 MAC、信道与 AES-128-CCMP 加密统一配置
+│   ├── board_config/       # 引脚定义与共享类型
+│   ├── dap_common/         # CMSIS-DAP v2 常量与包长解析
+│   └── wireless_link/      # ESP-NOW v2 多通道协议栈
 ├── firmware_tx/           # 发射机 (CherryUSB + LCD/Touch + LVGL 9.6)
 ├── firmware_rx/           # 接收机 (SWD/JTAG 引擎 + USB Host 透传)
 ├── hardware/              # 原理图 PDF 与 Layout
@@ -30,21 +31,21 @@
 └── docs/                  # 架构设计与测试基准报告
 ```
 
-## 烧录前必做：配置配对 MAC 地址
+## 烧录前必做：配置配对 MAC 与加密
 
-本工程使用两块 ESP32-S3 的 **Wi-Fi STA MAC 地址**进行静态一对一配对，**复刻或更换开发板时必须先修改 MAC 地址再编译烧录**，否则发射机与接收机无法互通。
+本工程使用两块 ESP32-S3 的 **Wi-Fi STA MAC 地址**进行静态一对一配对，并默认开启 **ESP-NOW 硬件 AES-128-CCMP 加密**。**复刻或更换开发板时只需修改 [components/connection_config.h](components/connection_config.h) 这一个文件**，发射机与接收机共用同一份配置。
 
 1. **读取两块开发板的 STA MAC**（任选一种方式）：
    - 使用 `esptool` 读取：`esptool --chip esp32s3 -p <PORT> read-mac`
    - 或先烧录一次后查看 UART0（`115200`）启动日志中的 `local=XX:XX:XX:XX:XX:XX`
-2. **填写配对 MAC 与信道**（任选一种方式，详见 [components/wireless_link/Kconfig](components/wireless_link/Kconfig) 顶部大段注释）：
-   - **推荐（`menuconfig`）**：分别在 `firmware_tx` 和 `firmware_rx` 目录执行 `idf.py menuconfig`，进入 `Wireless Probe Link Configuration`，填入：
-     - `WL_TX_STA_MAC`：发射机（TX）的 Wi-Fi STA MAC
-     - `WL_RX_STA_MAC`：接收机（RX）的 Wi-Fi STA MAC
-     - `WL_ESPNOW_CHANNEL`：固定 Wi-Fi 信道（默认 `6`，两端必须一致）
-   - **直接改默认值**：编辑 [components/wireless_link/Kconfig](components/wireless_link/Kconfig) 中 `WL_TX_STA_MAC` / `WL_RX_STA_MAC` 的 `default` 值（若目录中已存在旧 `sdkconfig`，需删除旧 `sdkconfig` 后重新编译才会生效）。
+2. **编辑 [components/connection_config.h](components/connection_config.h)**：
+   - `RX_MAC_ADDRESS`：接收机（RX）的 Wi-Fi STA MAC
+   - `TX_MAC_ADDRESS`：发射机（TX）的 Wi-Fi STA MAC
+   - `ESPNOW_CHANNEL`：固定 Wi-Fi 信道（默认 `6`，两端必须一致）
+   - `ENABLE_ENCRYPTION`：是否启用 ESP-NOW 硬件 AES-128-CCMP 加密（`true` / `false`）
+   - `ENCRYPTION_KEY`：16 字节 AES-128 密钥（复刻时建议自行修改）
 
-> 两端固件必须使用**完全相同的一组** TX/RX MAC 与相同的 `WL_ESPNOW_CHANNEL`；相关加载代码位于 [components/wireless_link/wireless_link.c](components/wireless_link/wireless_link.c)（搜 `[IMPORTANT / 烧录前必改]` 即可定位）。
+> 修改完成后分别重新编译并烧录 `firmware_rx` 与 `firmware_tx` 即可（相关加载代码位于 [components/wireless_link/wireless_link.c](components/wireless_link/wireless_link.c)）。
 
 ## 环境依赖与构建
 
@@ -69,14 +70,12 @@
 # 接收机 (RX)
 cd firmware_rx
 idf.py set-target esp32s3
-idf.py menuconfig   # 检查并填写 TX/RX 配对 MAC
 idf.py build
 idf.py -p <RX_PORT> flash
 
 # 发射机 (TX)
 cd ../firmware_tx
 idf.py set-target esp32s3
-idf.py menuconfig   # 填写与接收机相同的 TX/RX 配对 MAC
 idf.py build
 idf.py -p <TX_PORT> flash
 ```

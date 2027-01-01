@@ -168,6 +168,11 @@ static dap_measure_state_t measure_jtag_configure(const uint8_t *req, uint16_t a
     return measure_length(2U + (uint32_t)req[1], available, packet_limit, needed);
 }
 
+static dap_measure_state_t dap_measure_one(const uint8_t *request,
+                                        uint16_t available,
+                                        uint16_t packet_limit,
+                                        uint16_t *needed);
+
 static dap_measure_state_t measure_execute_commands(const uint8_t *req, uint16_t available,
                                                     uint16_t packet_limit, uint16_t *needed)
 {
@@ -190,7 +195,7 @@ static dap_measure_state_t measure_execute_commands(const uint8_t *req, uint16_t
         uint16_t sub_needed = 0;
         const uint16_t sub_limit = (uint16_t)(packet_limit - length);
         const dap_measure_state_t st =
-            dap_measure_request(&req[length], (uint16_t)(available - length), sub_limit, &sub_needed);
+            dap_measure_one(&req[length], (uint16_t)(available - length), sub_limit, &sub_needed);
         const uint32_t total = length + sub_needed;
         if (total > packet_limit) {
             *needed = packet_limit;
@@ -206,7 +211,7 @@ static dap_measure_state_t measure_execute_commands(const uint8_t *req, uint16_t
     return measure_length(length, available, packet_limit, needed);
 }
 
-dap_measure_state_t dap_measure_request(const uint8_t *request,
+static dap_measure_state_t dap_measure_one(const uint8_t *request,
                                         uint16_t available,
                                         uint16_t packet_limit,
                                         uint16_t *needed)
@@ -253,8 +258,28 @@ dap_measure_state_t dap_measure_request(const uint8_t *request,
         return measure_jtag_configure(request, available, packet_limit, needed);
     case ID_DAP_ExecuteCommands:
     case ID_DAP_QueueCommands:
-        return measure_execute_commands(request, available, packet_limit, needed);
+        /* Nested compound commands are invalid */
+        *needed = packet_limit;
+        return DAP_MEASURE_INVALID;
     default:
         return measure_fixed(1U, available, packet_limit, needed);
     }
+}
+
+dap_measure_state_t dap_measure_request(const uint8_t *request,
+                                        uint16_t available,
+                                        uint16_t packet_limit,
+                                        uint16_t *needed)
+{
+    if (!request || !needed || packet_limit == 0U) {
+        return DAP_MEASURE_INVALID;
+    }
+    if (available == 0U) {
+        *needed = 1U;
+        return DAP_MEASURE_INCOMPLETE;
+    }
+    if (request[0] == ID_DAP_ExecuteCommands || request[0] == ID_DAP_QueueCommands) {
+        return measure_execute_commands(request, available, packet_limit, needed);
+    }
+    return dap_measure_one(request, available, packet_limit, needed);
 }

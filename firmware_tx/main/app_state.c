@@ -81,6 +81,7 @@ void app_state_set_target(const probe_usb_target_info_t *info)
     if (!info) return;
     portENTER_CRITICAL(&s_mux);
     s_st.target = *info;
+    s_st.target.label[sizeof(s_st.target.label) - 1U] = '\0';
     if (s_st.target.label[0] == '\0') {
         strncpy(s_st.target.label, info->connected ? "USB SER" : "NO TARGET", sizeof(s_st.target.label) - 1U);
     }

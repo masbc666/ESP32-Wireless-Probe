@@ -28,6 +28,9 @@ static void on_dap_abort(void)
 
 static void on_sys_mode(probe_mode_t mode)
 {
+    if (mode != PROBE_MODE_DAP && mode != PROBE_MODE_USB_ISP) {
+        return;
+    }
     if (mode != s_mode) {
         s_mode = mode;
         s_mode_dirty = true;
@@ -101,6 +104,7 @@ static void dap_rx_task(void *arg)
             }
             dap_protocol_queue_flush(on_queued_resp_cb, NULL);
         }
+        dap_protocol_clear_abort();
         if (dap_protocol_queue_count() > 0U) {
             dap_protocol_queue_flush(on_queued_resp_cb, NULL);
         }

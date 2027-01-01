@@ -75,7 +75,7 @@ static bool on_color_trans_done(esp_lcd_panel_io_handle_t io,
     return hp == pdTRUE;
 }
 
-/* Semaphore-based wait eliminates Core 1 busy-wait loop (proven WDT fix) */
+/* Wait for DMA flush completion */
 static void flush_wait_cb(lv_display_t *disp)
 {
     (void)disp;

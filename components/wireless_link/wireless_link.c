@@ -1,4 +1,5 @@
 #include "wireless_link.h"
+#include "../connection_config.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -20,6 +21,11 @@
 #include "wl_proto.h"
 
 static const char *TAG = "wl";
+
+_Static_assert(ESPNOW_CHANNEL >= 1 && ESPNOW_CHANNEL <= 14, "ESPNOW_CHANNEL must be in 1..14");
+#if ENABLE_ENCRYPTION
+_Static_assert(sizeof(ENCRYPTION_KEY) - 1U == ESP_NOW_KEY_LEN, "ENCRYPTION_KEY must be exactly 16 bytes for AES-128");
+#endif
 
 #define WL_ONLINE_TIMEOUT_US      3500000LL
 #define WL_DAP_RESP_RETRY_MS      220U
@@ -134,7 +140,7 @@ static uint8_t s_sys_tx_seq;
 static wl_cdc_slot_t s_cdc_win[WL_CDC_WIN_SIZE];
 static uint8_t s_cdc_win_count;
 
-/* Receiver-side 8-slot DAP duplicate guard & response cache (supports W=4 pipelining & 8-slot QueueCommands) */
+/* Receiver-side 8-slot DAP duplicate guard & response cache */
 typedef struct {
     bool valid;
     bool resp_ready;
@@ -445,7 +451,7 @@ static void handle_rx_dap(const wl_frame_t *f)
     }
 
     if (s_role == WL_ROLE_RECEIVER && !(f->flags & WL_FLAG_IS_RESP)) {
-        /* Reuse already-verified CRC32 from wl_frame_decode() (single CRC pass) */
+        /* Reuse verified CRC32 from wl_frame_decode() */
         int dup_slot = -1;
         bool need_wake = false;
         portENTER_CRITICAL(&s_guard_mux);
@@ -730,19 +736,7 @@ esp_err_t wl_init(wl_role_t role, const wl_callbacks_t *cbs)
     s_cdc_tx_session_synced = false;
     s_cdc_win_count = 0U;
 
-    /* ==========================================================================
-     *  [IMPORTANT / 烧录前必改] ESP-NOW 对端 MAC 地址配对
-     * ==========================================================================
-     *  TX 会把 s_peer_mac 设为 CONFIG_WL_RX_STA_MAC，RX 会设为 CONFIG_WL_TX_STA_MAC。
-     *  请勿直接在这里硬编码，请通过以下任一方式修改为两块 ESP32-S3 的真实 STA MAC：
-     *    - 修改 components/wireless_link/Kconfig 中的 WL_TX_STA_MAC / WL_RX_STA_MAC
-     *      （若已有 sdkconfig，修改后需删除 sdkconfig 或重新 menuconfig 才会生效）
-     *    - 或分别在 firmware_tx / firmware_rx 下执行：
-     *      idf.py menuconfig -> Wireless Probe Link Configuration
-     *  获取方法：esptool --chip esp32s3 -p <PORT> read-mac
-     *            或上电查看 UART0 启动日志中的 `local=XX:XX:XX:XX:XX:XX`。
-     * ========================================================================== */
-    const char *peer_str = (role == WL_ROLE_TRANSMITTER) ? CONFIG_WL_RX_STA_MAC : CONFIG_WL_TX_STA_MAC;
+    const char *peer_str = (role == WL_ROLE_TRANSMITTER) ? RX_MAC_ADDRESS : TX_MAC_ADDRESS;
     if (!parse_mac_str(peer_str, s_peer_mac) || !mac_valid(s_peer_mac)) {
         ESP_LOGE(TAG, "Invalid peer MAC config: %s", peer_str);
         return ESP_ERR_INVALID_ARG;
@@ -757,8 +751,7 @@ esp_err_t wl_init(wl_role_t role, const wl_callbacks_t *cbs)
         return ret;
     }
 
-    /* Persist monotonic 1..15 boot_id in NVS (RTC_NOINIT fallback) so EN/CHIP_PU,
-     * software reset, and rapid power-cycles all have 0% collision. */
+    /* Monotonic 1..15 boot_id in NVS (RTC_NOINIT fallback) */
     uint8_t next_boot = (s_rtc_boot_magic == WL_RTC_BOOT_MAGIC &&
                          s_rtc_boot_seq >= 1U && s_rtc_boot_seq <= 15U)
                             ? (uint8_t)((s_rtc_boot_seq % 15U) + 1U)
@@ -797,17 +790,29 @@ esp_err_t wl_init(wl_role_t role, const wl_callbacks_t *cbs)
                         TAG, "wifi set protocol failed");
     ESP_RETURN_ON_ERROR(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW20),
                         TAG, "wifi set bandwidth failed");
-    ESP_RETURN_ON_ERROR(esp_wifi_set_channel(CONFIG_WL_ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE),
+    ESP_RETURN_ON_ERROR(esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE),
                         TAG, "wifi channel failed");
 
     ESP_RETURN_ON_ERROR(esp_now_init(), TAG, "esp_now_init failed");
+#if ENABLE_ENCRYPTION
+    uint8_t pmk[ESP_NOW_KEY_LEN];
+    for (size_t i = 0; i < ESP_NOW_KEY_LEN; i++) {
+        pmk[i] = (uint8_t)(((const uint8_t *)ENCRYPTION_KEY)[i] ^ (uint8_t)(0x5AU + i));
+    }
+    ESP_RETURN_ON_ERROR(esp_now_set_pmk(pmk), TAG, "esp_now_set_pmk failed");
+#endif
     ESP_RETURN_ON_ERROR(esp_wifi_get_mac(WIFI_IF_STA, s_local_mac), TAG, "get mac failed");
 
     esp_now_peer_info_t peer = {0};
     memcpy(peer.peer_addr, s_peer_mac, ESP_NOW_ETH_ALEN);
-    peer.channel = CONFIG_WL_ESPNOW_CHANNEL;
+    peer.channel = ESPNOW_CHANNEL;
     peer.ifidx = WIFI_IF_STA;
+#if ENABLE_ENCRYPTION
+    peer.encrypt = true;
+    memcpy(peer.lmk, ENCRYPTION_KEY, ESP_NOW_KEY_LEN);
+#else
     peer.encrypt = false;
+#endif
     ESP_RETURN_ON_ERROR(esp_now_add_peer(&peer), TAG, "add peer failed");
     apply_peer_rate(WL_RATE_TIER_DEFAULT);
 
@@ -816,8 +821,9 @@ esp_err_t wl_init(wl_role_t role, const wl_callbacks_t *cbs)
 
     uint32_t ver = 0;
     (void)esp_now_get_version(&ver);
-    ESP_LOGI(TAG, "ESP-NOW v%" PRIu32 " ready role=%s ch=%d rate=%s mtu=%u local=%02X:%02X:%02X:%02X:%02X:%02X peer=%02X:%02X:%02X:%02X:%02X:%02X",
-             ver, (role == WL_ROLE_TRANSMITTER) ? "TX" : "RX", CONFIG_WL_ESPNOW_CHANNEL,
+    ESP_LOGI(TAG, "ESP-NOW v%" PRIu32 " ready role=%s ch=%d enc=%s rate=%s mtu=%u local=%02X:%02X:%02X:%02X:%02X:%02X peer=%02X:%02X:%02X:%02X:%02X:%02X",
+             ver, (role == WL_ROLE_TRANSMITTER) ? "TX" : "RX", ESPNOW_CHANNEL,
+             ENABLE_ENCRYPTION ? "CCMP" : "OFF",
              s_rate_table[s_rate_tier].name, (unsigned)WL_MAX_PAYLOAD_LEN,
              s_local_mac[0], s_local_mac[1], s_local_mac[2], s_local_mac[3], s_local_mac[4], s_local_mac[5],
              s_peer_mac[0], s_peer_mac[1], s_peer_mac[2], s_peer_mac[3], s_peer_mac[4], s_peer_mac[5]);
@@ -1019,11 +1025,7 @@ esp_err_t wl_sys_send_credit_update(uint8_t credits)
     return ret;
 }
 
-/* ---- CH_DAP (2-frame RPC: no redundant WL_CH_ACK) ----
- * Each DAP command uses 2 wireless frames (request -> response) instead of 4.
- * On timeout (WL_DAP_RESP_RETRY_MS), TX resends the same (seq, gen); RX uses
- * its 8-slot duplicate guard & cached response (s_dap_hist[])
- * to avoid re-executing side effects while recovering from lost responses. */
+/* ---- CH_DAP (request/response RPC with 8-slot duplicate cache) ---- */
 static esp_err_t dap_send_frame(const uint8_t *payload, uint16_t len,
                                 uint8_t flags, uint8_t seq, uint8_t gen)
 {
@@ -1449,7 +1451,7 @@ static void cdc_retransmit_window(void)
     }
 }
 
-/* Adaptive RTO and effective congestion window for full-load interference resilience */
+/* Adaptive RTO and congestion window */
 static TickType_t cdc_current_rto_ticks(uint8_t retries)
 {
     uint32_t base_ms;

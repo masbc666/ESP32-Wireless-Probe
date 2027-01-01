@@ -20,7 +20,7 @@ static const char *TAG = "usb_dap";
 #define DAP_OUT_EP                     0x02U
 #define USBD_VID                       0x0D28U
 #define USBD_PID                       0x0204U
-#define USBD_BCD_DEVICE                0x0104U
+#define USBD_BCD_DEVICE                0x0105U
 #define USBD_MAX_POWER                 500U
 #define USB_CONFIG_SIZE                (9 + 9 + 7 + 7)
 #define USBD_MSOS_VENDOR_CODE          0x20U
@@ -79,7 +79,7 @@ static volatile bool s_controls_locked;
 static volatile uint8_t s_session_gen = 1U;
 static volatile bool s_abort_pending;
 
-/* Zero-copy static ring buffers replacing 1KB xQueueSendFromISR copies */
+/* Static request/response ring buffers */
 static dap_pkt_item_t s_req_ring[DAP_REQ_QUEUE_DEPTH];
 static uint8_t s_req_head;
 static uint8_t s_req_tail;
@@ -536,6 +536,10 @@ static bool is_local_cmd_id(uint8_t id)
 static void push_resp_ring(const uint8_t *data, uint16_t len, uint8_t gen)
 {
     portENTER_CRITICAL_SAFE(&s_usb_mux);
+    if (gen != s_session_gen) {
+        portEXIT_CRITICAL_SAFE(&s_usb_mux);
+        return;
+    }
     if (s_resp_count < DAP_REQ_QUEUE_DEPTH) {
         dap_pkt_item_t *slot = &s_resp_ring[s_resp_head];
         slot->len = len;

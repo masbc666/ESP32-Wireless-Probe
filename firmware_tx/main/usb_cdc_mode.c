@@ -5,6 +5,7 @@
 
 #include "app_state.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/stream_buffer.h"
@@ -28,6 +29,7 @@ static const char *TAG = "usb_cdc";
 #define CDC_SB_SIZE            24576U  /* 24 KiB buffer (17 credits) */
 #define CDC_OUT_PAUSE_THRESH   2048U   /* NAK backpressure threshold on FS OUT endpoint */
 #define CDC_CREDIT_UNIT        1440U   /* Matches WL_MAX_PAYLOAD_LEN */
+#define CDC_IDLE_FLUSH_US      2000LL  /* Flush <64B short packets immediately after idle */
 
 typedef enum {
     CDC_CTRL_EVT_LINE_CODING = 1,
@@ -468,6 +470,7 @@ static void cdc_tx_task(void *arg)
     (void)arg;
     static uint8_t chunk[WL_MAX_PAYLOAD_LEN];
     cdc_ctrl_evt_t evt;
+    int64_t last_tx_us = 0;
 
     for (;;) {
         /* 1. Process control commands ONLY after flushing pending TX data (barrier!) */
@@ -526,8 +529,11 @@ static void cdc_tx_task(void *arg)
             (void)wl_cdc_flush(300);
             continue;
         }
-        /* Flush short SLIP frames (tail byte 0xC0) with 0 ms wait to cut esptool RTT */
-        if (!(got <= 64U && chunk[got - 1U] == 0xC0U)) {
+        /* Flush short SLIP frames or <64B packets after idle with 0 ms wait */
+        const int64_t now_us = esp_timer_get_time();
+        const bool fast_flush = (got <= 64U && chunk[got - 1U] == 0xC0U) ||
+                                (got < 64U && (now_us - last_tx_us) >= CDC_IDLE_FLUSH_US);
+        if (!fast_flush) {
             while (got < sizeof(chunk)) {
                 if (uxQueueMessagesWaiting(s_ctrl_q) > 0U || s_stopping) {
                     break; /* Stop coalescing so baud/DTR/RTS barrier executes immediately */
@@ -541,6 +547,7 @@ static void cdc_tx_task(void *arg)
             }
         }
         send_cdc_chunk_reliable(chunk, (uint16_t)got);
+        last_tx_us = esp_timer_get_time();
     }
 }
 

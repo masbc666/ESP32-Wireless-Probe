@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/stream_buffer.h"
@@ -21,6 +22,7 @@ static const char *TAG = "usb_bridge";
 #define BRIDGE_CHUNK_SIZE      WL_MAX_PAYLOAD_LEN
 #define CREDIT_UNIT            1440U
 #define USB_CDC_IO_BUF_SIZE    1536U
+#define BRIDGE_IDLE_FLUSH_US   2000LL  /* Flush <64B short packets immediately after idle */
 
 /* Serial interface selection priority on multi-interface HUB boards (e.g. CH334F):
  * dedicated UART bridges > ESP32 native USB-Serial/JTAG > generic CDC-ACM. */
@@ -557,6 +559,7 @@ static void bridge_uplink_task(void *arg)
 {
     (void)arg;
     static uint8_t buf[BRIDGE_CHUNK_SIZE];
+    int64_t last_tx_us = 0;
     for (;;) {
         if (s_ul_drain_req) {
             s_ul_drain_req = false;
@@ -570,8 +573,11 @@ static void bridge_uplink_task(void *arg)
             }
             continue;
         }
-        /* Short coalescing window (1ms); flush short SLIP ACKs immediately (0ms) */
-        if (!(got <= 64U && buf[got - 1U] == 0xC0U)) {
+        /* Flush short SLIP frames or <64B packets after idle with 0 ms wait */
+        const int64_t now_us = esp_timer_get_time();
+        const bool fast_flush = (got <= 64U && buf[got - 1U] == 0xC0U) ||
+                                (got < 64U && (now_us - last_tx_us) >= BRIDGE_IDLE_FLUSH_US);
+        if (!fast_flush) {
             while (got < sizeof(buf)) {
                 const size_t more = xStreamBufferReceive(s_uplink_sb, &buf[got],
                                                          sizeof(buf) - got, 1);
@@ -589,6 +595,7 @@ static void bridge_uplink_task(void *arg)
             }
             vTaskDelay(pdMS_TO_TICKS(10));
         }
+        last_tx_us = esp_timer_get_time();
         if (sret != ESP_OK && s_enabled && wl_is_peer_online()) {
             ESP_LOGW(TAG, "uplink send(%u) failed after retries: %s", (unsigned)got, esp_err_to_name(sret));
         }

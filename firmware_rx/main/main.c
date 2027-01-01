@@ -98,11 +98,8 @@ static void dap_rx_task(void *arg)
             (void)wl_dap_send_response(resp, 2U, seq, gen);
             continue;
         }
-        if (is_queued) {
-            if (dap_protocol_queue_push(req, req_len, seq, gen)) {
-                continue;
-            }
-            dap_protocol_queue_flush(on_queued_resp_cb, NULL);
+        if (is_queued && dap_protocol_queue_push(req, req_len, seq, gen)) {
+            continue;
         }
         dap_protocol_clear_abort();
         if (dap_protocol_queue_count() > 0U) {

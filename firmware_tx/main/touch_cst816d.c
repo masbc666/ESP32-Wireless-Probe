@@ -46,9 +46,12 @@ static void tp_task(void *arg)
     for (;;) {
         (void)xSemaphoreTake(s_sem, portMAX_DELAY);
         if (i2c_master_transmit_receive(s_dev, &reg, 1, buf, sizeof(buf),
-                                        pdMS_TO_TICKS(TP_XFER_TIMEOUT_MS)) != ESP_OK) {
+                                        TP_XFER_TIMEOUT_MS) != ESP_OK) {
+            vTaskDelay(pdMS_TO_TICKS(5));
             continue;
         }
+        /* CST816D INT is active-low; on POSEDGE buf[0] (FingerNum) may already be 0 while
+         * buf[1..4] holds the tap coordinates. Release is handled by TX_TOUCH_RELEASE_TIMEOUT_MS. */
         const uint16_t x = (uint16_t)(((buf[1] & 0x0FU) << 8) | buf[2]);
         const uint16_t y = (uint16_t)(((buf[3] & 0x0FU) << 8) | buf[4]);
         const int64_t now_us = esp_timer_get_time();
@@ -123,7 +126,8 @@ esp_err_t touch_cst816d_init(void)
         ESP_LOGW(TAG, "INT isr unavailable: %s", esp_err_to_name(err));
     }
 
-    xTaskCreatePinnedToCore(tp_task, "tp_task", 3072, NULL, 5, NULL, 1);
+    /* Priority 3 < lvgl_task (4) so noisy touch interrupts can never starve UI TWDT */
+    xTaskCreatePinnedToCore(tp_task, "tp_task", 3072, NULL, 3, NULL, 1);
     ESP_LOGI(TAG, "CST816D ready (I2C 400kHz, addr=0x%02X, POSEDGE, calibrated map)", TX_TOUCH_I2C_ADDR);
     return ESP_OK;
 }

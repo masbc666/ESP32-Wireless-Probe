@@ -82,7 +82,7 @@ esp_err_t wl_dap_enqueue_request(const uint8_t *req, uint16_t req_len,
                                  uint8_t gen, uint8_t *seq_out,
                                  uint32_t timeout_ms);
 esp_err_t wl_dap_resend_request(const uint8_t *req, uint16_t req_len,
-                                uint8_t seq, uint8_t gen);
+                                uint8_t seq, uint8_t gen, bool queued);
 esp_err_t wl_dap_recv_response(uint8_t *resp, uint16_t *resp_len,
                                uint8_t *seq_out, uint8_t *gen_out,
                                TickType_t timeout);

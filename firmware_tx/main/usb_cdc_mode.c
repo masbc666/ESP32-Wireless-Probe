@@ -162,6 +162,7 @@ static volatile bool s_stopping;
 static volatile bool s_out_paused;
 static volatile bool s_in_busy;
 static volatile bool s_in_zlp;
+static volatile bool s_low_credit_latched;
 static volatile bool s_dtr;
 static volatile bool s_rts;
 static volatile uint32_t s_baud = 115200U;
@@ -204,8 +205,14 @@ bool usb_cdc_mode_on_uplink_data(const uint8_t *data, uint16_t len, uint8_t *cre
             }
         }
     }
+    const uint8_t cur_credits = compute_credits();
+    if (!accepted || cur_credits <= 3U) {
+        portENTER_CRITICAL_SAFE(&s_cdc_mux);
+        s_low_credit_latched = true;
+        portEXIT_CRITICAL_SAFE(&s_cdc_mux);
+    }
     if (credits_out) {
-        *credits_out = compute_credits();
+        *credits_out = cur_credits;
     }
     return accepted;
 }
@@ -262,8 +269,6 @@ void usbd_cdc_acm_set_line_coding(uint8_t busid, uint8_t intf, struct cdc_line_c
     (void)busid;
     (void)intf;
     if (!lc || !s_ctrl_q) return;
-    s_cur_lc = *lc;
-    s_baud = lc->dwDTERate;
     const probe_line_coding_t next_lc = {
         .baud_rate = lc->dwDTERate,
         .stop_bits = lc->bCharFormat,
@@ -271,6 +276,8 @@ void usbd_cdc_acm_set_line_coding(uint8_t busid, uint8_t intf, struct cdc_line_c
         .data_bits = lc->bDataBits,
     };
     portENTER_CRITICAL_SAFE(&s_cdc_mux);
+    s_cur_lc = *lc;
+    s_baud = lc->dwDTERate;
     if (s_queued_lc_valid &&
         s_queued_lc.baud_rate == next_lc.baud_rate &&
         s_queued_lc.stop_bits == next_lc.stop_bits &&
@@ -301,7 +308,9 @@ void usbd_cdc_acm_get_line_coding(uint8_t busid, uint8_t intf, struct cdc_line_c
     (void)busid;
     (void)intf;
     if (lc) {
+        portENTER_CRITICAL_SAFE(&s_cdc_mux);
         *lc = s_cur_lc;
+        portEXIT_CRITICAL_SAFE(&s_cdc_mux);
     }
 }
 
@@ -311,20 +320,27 @@ void usbd_cdc_acm_set_dtr(uint8_t busid, uint8_t intf, bool dtr)
 {
     (void)busid;
     (void)intf;
+    portENTER_CRITICAL_SAFE(&s_cdc_mux);
     s_dtr = dtr;
+    portEXIT_CRITICAL_SAFE(&s_cdc_mux);
 }
 
 void usbd_cdc_acm_set_rts(uint8_t busid, uint8_t intf, bool rts)
 {
     (void)busid;
     (void)intf;
+    if (!s_ctrl_q) {
+        portENTER_CRITICAL_SAFE(&s_cdc_mux);
+        s_rts = rts;
+        portEXIT_CRITICAL_SAFE(&s_cdc_mux);
+        return;
+    }
+    portENTER_CRITICAL_SAFE(&s_cdc_mux);
     s_rts = rts;
-    if (!s_ctrl_q) return;
     const probe_line_state_t next_ls = {
         .dtr = s_dtr ? 1U : 0U,
         .rts = rts ? 1U : 0U,
     };
-    portENTER_CRITICAL_SAFE(&s_cdc_mux);
     if (s_queued_ls_valid &&
         s_queued_ls.dtr == next_ls.dtr &&
         s_queued_ls.rts == next_ls.rts) {
@@ -369,6 +385,7 @@ static void cdc_out_cb(uint8_t busid, uint8_t ep, uint32_t nbytes)
     if (nbytes > 0U && s_tx_sb) {
         (void)xStreamBufferSendFromISR(s_tx_sb, s_out_buf, nbytes, &hpw);
     }
+    portENTER_CRITICAL_SAFE(&s_cdc_mux);
     if (s_stopping || !s_configured) {
         s_out_paused = true;
     } else if (xStreamBufferSpacesAvailable(s_tx_sb) < CDC_OUT_PAUSE_THRESH) {
@@ -376,9 +393,13 @@ static void cdc_out_cb(uint8_t busid, uint8_t ep, uint32_t nbytes)
          * Keep read length at CDC_MAX_MPS (64B) so DWC2 delivers clean packets. */
         s_out_paused = true;
     } else {
-        s_out_paused = false;
-        usbd_ep_start_read(busid, CDC_OUT_EP, s_out_buf, CDC_MAX_MPS);
+        if (usbd_ep_start_read(busid, CDC_OUT_EP, s_out_buf, CDC_MAX_MPS) == 0) {
+            s_out_paused = false;
+        } else {
+            s_out_paused = true;
+        }
     }
+    portEXIT_CRITICAL_SAFE(&s_cdc_mux);
     if (hpw == pdTRUE) portYIELD_FROM_ISR();
 }
 
@@ -386,18 +407,25 @@ static void cdc_in_cb(uint8_t busid, uint8_t ep, uint32_t nbytes)
 {
     (void)ep;
     (void)nbytes;
-    if (s_stopping) {
+    bool notify = false;
+    portENTER_CRITICAL_SAFE(&s_cdc_mux);
+    if (s_stopping || !s_configured) {
         s_in_zlp = false;
         s_in_busy = false;
-        return;
+    } else if (s_in_zlp) {
+        if (usbd_ep_start_write(busid, CDC_IN_EP, NULL, 0) == 0) {
+            s_in_zlp = false;
+        } else {
+            /* Keep s_in_zlp=true so cdc_in_pump_task retries ZLP before next data packet */
+            s_in_busy = false;
+            notify = true;
+        }
+    } else {
+        s_in_busy = false;
+        notify = true;
     }
-    if (s_in_zlp) {
-        s_in_zlp = false;
-        usbd_ep_start_write(busid, CDC_IN_EP, NULL, 0);
-        return;
-    }
-    s_in_busy = false;
-    if (s_in_task) {
+    portEXIT_CRITICAL_SAFE(&s_cdc_mux);
+    if (notify && s_in_task) {
         BaseType_t hpw = pdFALSE;
         vTaskNotifyGiveFromISR(s_in_task, &hpw);
         if (hpw == pdTRUE) portYIELD_FROM_ISR();
@@ -406,30 +434,42 @@ static void cdc_in_cb(uint8_t busid, uint8_t ep, uint32_t nbytes)
 
 static void usb_event_cb(uint8_t busid, uint8_t event)
 {
+    BaseType_t hpw = pdFALSE;
     switch (event) {
     case USBD_EVENT_RESET:
+        portENTER_CRITICAL_SAFE(&s_cdc_mux);
         s_configured = false;
         s_in_busy = false;
         s_in_zlp = false;
         s_out_paused = false;
-        portENTER_CRITICAL_SAFE(&s_cdc_mux);
         s_queued_lc_valid = false;
         s_queued_ls_valid = false;
         portEXIT_CRITICAL_SAFE(&s_cdc_mux);
+        if (s_in_task) {
+            vTaskNotifyGiveFromISR(s_in_task, &hpw);
+        }
         break;
     case USBD_EVENT_CONFIGURED:
+        portENTER_CRITICAL_SAFE(&s_cdc_mux);
         s_configured = true;
         s_in_busy = false;
-        s_out_paused = false;
-        portENTER_CRITICAL_SAFE(&s_cdc_mux);
+        s_in_zlp = false;
         s_queued_lc_valid = false;
         s_queued_ls_valid = false;
+        if (usbd_ep_start_read(busid, CDC_OUT_EP, s_out_buf, CDC_MAX_MPS) == 0) {
+            s_out_paused = false;
+        } else {
+            s_out_paused = true;
+        }
         portEXIT_CRITICAL_SAFE(&s_cdc_mux);
-        usbd_ep_start_read(busid, CDC_OUT_EP, s_out_buf, CDC_MAX_MPS);
+        if (s_in_task) {
+            vTaskNotifyGiveFromISR(s_in_task, &hpw);
+        }
         break;
     default:
         break;
     }
+    if (hpw == pdTRUE) portYIELD_FROM_ISR();
 }
 
 static struct usbd_endpoint s_out_ep = { .ep_addr = CDC_OUT_EP, .ep_cb = cdc_out_cb };
@@ -456,13 +496,29 @@ static void send_cdc_chunk_reliable(const uint8_t *chunk, uint16_t len)
     }
 }
 
+static void try_resume_out_ep(void)
+{
+    if (s_out_paused && s_configured && !s_stopping &&
+        xStreamBufferSpacesAvailable(s_tx_sb) >= (CDC_OUT_PAUSE_THRESH * 2U)) {
+        portENTER_CRITICAL_SAFE(&s_cdc_mux);
+        if (s_out_paused && s_configured && !s_stopping) {
+            if (usbd_ep_start_read(TX_USB_BUS_ID, CDC_OUT_EP, s_out_buf, CDC_MAX_MPS) == 0) {
+                s_out_paused = false;
+            }
+        }
+        portEXIT_CRITICAL_SAFE(&s_cdc_mux);
+    }
+}
+
 static void flush_tx_sb_now(uint8_t *chunk)
 {
     for (;;) {
+        try_resume_out_ep();
         size_t n = xStreamBufferReceive(s_tx_sb, chunk, WL_MAX_PAYLOAD_LEN, 0);
         if (n == 0U) break;
         send_cdc_chunk_reliable(chunk, (uint16_t)n);
     }
+    try_resume_out_ep();
 }
 
 static void cdc_tx_task(void *arg)
@@ -512,15 +568,7 @@ static void cdc_tx_task(void *arg)
         }
 
         /* 2. Resume USB OUT if hardware backpressure was active and space freed */
-        if (s_out_paused && s_configured && !s_stopping &&
-            xStreamBufferSpacesAvailable(s_tx_sb) >= (CDC_OUT_PAUSE_THRESH * 2U)) {
-            portENTER_CRITICAL_SAFE(&s_cdc_mux);
-            if (s_out_paused && s_configured && !s_stopping) {
-                s_out_paused = false;
-                usbd_ep_start_read(TX_USB_BUS_ID, CDC_OUT_EP, s_out_buf, CDC_MAX_MPS);
-            }
-            portEXIT_CRITICAL_SAFE(&s_cdc_mux);
-        }
+        try_resume_out_ep();
 
         /* 3. Coalesce outgoing PC bytes into up to WL_MAX_PAYLOAD_LEN (1440B) chunks.
          * On idle timeout, flush any un-ACKed sliding-window tail promptly. */
@@ -547,37 +595,95 @@ static void cdc_tx_task(void *arg)
             }
         }
         send_cdc_chunk_reliable(chunk, (uint16_t)got);
+        try_resume_out_ep();
         last_tx_us = esp_timer_get_time();
+    }
+}
+
+static void maybe_send_credit_update(void)
+{
+    bool should_try = false;
+    /* Clear latch BEFORE checking credits so a concurrent Wi-Fi RX fill re-latches cleanly */
+    portENTER_CRITICAL_SAFE(&s_cdc_mux);
+    if (s_low_credit_latched) {
+        should_try = true;
+        s_low_credit_latched = false;
+    }
+    portEXIT_CRITICAL_SAFE(&s_cdc_mux);
+    if (!should_try) {
+        return;
+    }
+
+    const uint8_t c = compute_credits();
+    if (c < 6U || wl_sys_send_credit_update(c) != ESP_OK || compute_credits() <= 3U) {
+        portENTER_CRITICAL_SAFE(&s_cdc_mux);
+        s_low_credit_latched = true;
+        portEXIT_CRITICAL_SAFE(&s_cdc_mux);
     }
 }
 
 static void cdc_in_pump_task(void *arg)
 {
     (void)arg;
-    uint8_t last_credits = 255U;
+    size_t pending_len = 0U;
     for (;;) {
-        if (s_stopping || !s_configured || s_in_busy) {
+        if (s_stopping) {
+            pending_len = 0U;
             (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
             continue;
         }
-        const size_t n = xStreamBufferReceive(s_rx_sb, s_in_buf, sizeof(s_in_buf), pdMS_TO_TICKS(10));
-        if (n > 0U) {
-            bool started = false;
-            portENTER_CRITICAL(&s_cdc_mux);
-            if (s_configured && !s_stopping && !s_in_busy) {
-                s_in_zlp = ((n % CDC_MAX_MPS) == 0U);
+        if (!s_configured || s_in_busy) {
+            maybe_send_credit_update();
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
+            continue;
+        }
+
+        /* Priority 1: retry any pending ZLP before sending the next data chunk */
+        if (s_in_zlp) {
+            bool zlp_ok = false;
+            portENTER_CRITICAL_SAFE(&s_cdc_mux);
+            if (s_configured && !s_stopping && !s_in_busy && s_in_zlp) {
                 s_in_busy = true;
-                usbd_ep_start_write(TX_USB_BUS_ID, CDC_IN_EP, s_in_buf, (uint32_t)n);
-                started = true;
-            }
-            portEXIT_CRITICAL(&s_cdc_mux);
-            if (started) {
-                const uint8_t c = compute_credits();
-                if (last_credits <= 3U && c >= 6U) {
-                    (void)wl_sys_send_credit_update(c);
+                if (usbd_ep_start_write(TX_USB_BUS_ID, CDC_IN_EP, NULL, 0) == 0) {
+                    s_in_zlp = false;
+                    zlp_ok = true;
+                } else {
+                    s_in_busy = false;
                 }
-                last_credits = c;
             }
+            portEXIT_CRITICAL_SAFE(&s_cdc_mux);
+            if (!zlp_ok) {
+                vTaskDelay(1);
+            }
+            continue;
+        }
+
+        /* Priority 2: hold already-dequeued s_in_buf across transient IN failures (zero data loss) */
+        if (pending_len == 0U) {
+            pending_len = xStreamBufferReceive(s_rx_sb, s_in_buf, sizeof(s_in_buf), pdMS_TO_TICKS(10));
+        }
+        if (pending_len > 0U) {
+            bool started = false;
+            portENTER_CRITICAL_SAFE(&s_cdc_mux);
+            if (s_configured && !s_stopping && !s_in_busy && !s_in_zlp) {
+                s_in_zlp = ((pending_len % CDC_MAX_MPS) == 0U);
+                s_in_busy = true;
+                if (usbd_ep_start_write(TX_USB_BUS_ID, CDC_IN_EP, s_in_buf, (uint32_t)pending_len) == 0) {
+                    started = true;
+                } else {
+                    s_in_busy = false;
+                    s_in_zlp = false;
+                }
+            }
+            portEXIT_CRITICAL_SAFE(&s_cdc_mux);
+            if (started) {
+                pending_len = 0U;
+                maybe_send_credit_update();
+            } else {
+                vTaskDelay(1);
+            }
+        } else {
+            maybe_send_credit_update();
         }
     }
 }

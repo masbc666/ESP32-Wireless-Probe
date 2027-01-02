@@ -1,6 +1,7 @@
 #include "usb_dap_mode.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "app_state.h"
@@ -38,8 +39,8 @@ static const char *TAG = "usb_dap";
 #define DAP_REQ_QUEUE_MASK             (DAP_REQ_QUEUE_DEPTH - 1U)
 #define DAP_INFLIGHT_MAX               4U
 #define DAP_INFLIGHT_SLOTS             8U
-#define DAP_RETRY_SLICE_MS             220U
-#define DAP_RETRY_MAX                  12U
+#define DAP_RETRY_SLICE_MS             400U
+#define DAP_RETRY_MAX                  16U
 
 typedef struct {
     uint16_t packet_size;
@@ -57,6 +58,7 @@ typedef struct {
     uint8_t gen;
     uint8_t retries;
     uint8_t resp_ready;
+    uint8_t is_queued;
     uint16_t req_len;
     uint16_t resp_len;
     TickType_t sent_tick;
@@ -79,18 +81,18 @@ static volatile bool s_controls_locked;
 static volatile uint8_t s_session_gen = 1U;
 static volatile bool s_abort_pending;
 
-/* Static request/response ring buffers */
-static dap_pkt_item_t s_req_ring[DAP_REQ_QUEUE_DEPTH];
+/* On-demand request/response ring buffers (allocated only in DAP mode to save ~34 KiB RAM in USB_ISP mode) */
+static dap_pkt_item_t *s_req_ring;
 static uint8_t s_req_head;
 static uint8_t s_req_tail;
-static uint8_t s_req_count;
+static volatile uint8_t s_req_count;
 
-static dap_pkt_item_t s_resp_ring[DAP_REQ_QUEUE_DEPTH];
+static dap_pkt_item_t *s_resp_ring;
 static uint8_t s_resp_head;
 static uint8_t s_resp_tail;
-static uint8_t s_resp_count;
+static volatile uint8_t s_resp_count;
 
-static dap_inflight_slot_t s_inflight[DAP_INFLIGHT_SLOTS];
+static dap_inflight_slot_t *s_inflight;
 static uint8_t s_inflight_cnt;
 
 static TaskHandle_t s_dap_task;
@@ -98,6 +100,7 @@ static TaskHandle_t s_dap_task;
 static USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint8_t s_out_buf[DAP_USB_EP_MPS];
 static USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint8_t s_in_buf[DAP_PACKET_SIZE];
 static portMUX_TYPE s_usb_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool s_configured;
 static volatile bool s_out_idle = true;
 static volatile bool s_in_idle = true;
 static volatile bool s_in_zlp_pending;
@@ -220,29 +223,48 @@ static void session_reset_state(bool bump_gen)
 
 static void start_out_if_ready(void)
 {
-    if (s_stopping || !s_out_idle || s_req_count >= DAP_REQ_QUEUE_DEPTH) {
+    if (s_stopping || !s_configured || !s_out_idle || s_req_count >= DAP_REQ_QUEUE_DEPTH) {
         return;
     }
-    s_out_idle = false;
     /* ALWAYS read 64B (FS MPS) so DWC2 never concatenates pipelined OUT packets */
-    usbd_ep_start_read(TX_USB_BUS_ID, DAP_OUT_EP, s_out_buf, DAP_USB_EP_MPS);
+    if (usbd_ep_start_read(TX_USB_BUS_ID, DAP_OUT_EP, s_out_buf, DAP_USB_EP_MPS) == 0) {
+        s_out_idle = false;
+    }
 }
 
 static void start_in_if_ready(void)
 {
-    if (s_stopping || !s_in_idle || s_resp_count == 0U) {
+    if (s_stopping || !s_configured || !s_in_idle) {
+        return;
+    }
+    /* Priority 1: retry any pending ZLP before sending the next response packet */
+    if (s_in_zlp_pending) {
+        s_in_idle = false;
+        if (usbd_ep_start_write(TX_USB_BUS_ID, DAP_IN_EP, NULL, 0) == 0) {
+            s_in_zlp_pending = false;
+        } else {
+            s_in_idle = true;
+        }
+        return;
+    }
+    if (s_resp_count == 0U) {
         return;
     }
     dap_pkt_item_t *tx_pkt = &s_resp_ring[s_resp_tail];
     const uint16_t len = tx_pkt->len;
     memcpy(s_in_buf, tx_pkt->data, len);
-    s_resp_tail = (uint8_t)((s_resp_tail + 1U) & DAP_REQ_QUEUE_MASK);
-    s_resp_count--;
     const uint16_t limit = s_pkt_size;
-    s_in_zlp_pending = (len > 0U && len < DAP_PACKET_SIZE &&
-                        len < limit && ((len % DAP_USB_EP_MPS) == 0U));
+    const bool zlp = (len > 0U && len < DAP_PACKET_SIZE &&
+                      len < limit && ((len % DAP_USB_EP_MPS) == 0U));
+    s_in_zlp_pending = zlp;
     s_in_idle = false;
-    usbd_ep_start_write(TX_USB_BUS_ID, DAP_IN_EP, s_in_buf, len);
+    if (usbd_ep_start_write(TX_USB_BUS_ID, DAP_IN_EP, s_in_buf, len) == 0) {
+        s_resp_tail = (uint8_t)((s_resp_tail + 1U) & DAP_REQ_QUEUE_MASK);
+        s_resp_count--;
+    } else {
+        s_in_zlp_pending = false;
+        s_in_idle = true;
+    }
 }
 
 static void notify_dap_task_isr(BaseType_t *hpw)
@@ -402,9 +424,18 @@ static void dap_in_cb(uint8_t busid, uint8_t ep, uint32_t nbytes)
     BaseType_t hpw = pdFALSE;
     portENTER_CRITICAL_SAFE(&s_usb_mux);
     if (s_in_zlp_pending) {
-        s_in_zlp_pending = false;
-        usbd_ep_start_write(TX_USB_BUS_ID, DAP_IN_EP, NULL, 0);
+        if (usbd_ep_start_write(TX_USB_BUS_ID, DAP_IN_EP, NULL, 0) == 0) {
+            s_in_zlp_pending = false;
+            portEXIT_CRITICAL_SAFE(&s_usb_mux);
+            return;
+        }
+        /* Keep s_in_zlp_pending=true; self-heal in dap_tx_task will retry ZLP first */
+        s_in_idle = true;
+        notify_dap_task_isr(&hpw);
         portEXIT_CRITICAL_SAFE(&s_usb_mux);
+        if (hpw == pdTRUE) {
+            portYIELD_FROM_ISR();
+        }
         return;
     }
     s_in_idle = true;
@@ -419,25 +450,34 @@ static void dap_in_cb(uint8_t busid, uint8_t ep, uint32_t nbytes)
 static void usb_event_cb(uint8_t busid, uint8_t event)
 {
     (void)busid;
+    BaseType_t hpw = pdFALSE;
     portENTER_CRITICAL_SAFE(&s_usb_mux);
     switch (event) {
     case USBD_EVENT_RESET:
+        s_configured = false;
         s_out_idle = true;
         s_in_idle = true;
         s_in_zlp_pending = false;
         session_reset_state(true);
         s_req_head = s_req_tail = s_req_count = 0U;
         s_resp_head = s_resp_tail = s_resp_count = 0U;
+        notify_dap_task_isr(&hpw);
         break;
     case USBD_EVENT_CONFIGURED:
+        s_configured = true;
         s_out_idle = true;
         s_in_idle = true;
+        s_in_zlp_pending = false;
         start_out_if_ready();
+        notify_dap_task_isr(&hpw);
         break;
     default:
         break;
     }
     portEXIT_CRITICAL_SAFE(&s_usb_mux);
+    if (hpw == pdTRUE) {
+        portYIELD_FROM_ISR();
+    }
 }
 
 static struct usbd_endpoint s_out_ep = { .ep_addr = DAP_OUT_EP, .ep_cb = dap_out_cb };
@@ -581,6 +621,7 @@ static void dap_tx_task(void *arg)
         if (s_pkt_compat) {
             const int64_t now_us = esp_timer_get_time();
             const int64_t defer = (s_compat_host_mode == 2U) ? DAP_COMPAT_PADDED_DEFER_US : DAP_COMPAT_DEFER_US;
+            bool entered_setup = false;
             portENTER_CRITICAL_SAFE(&s_usb_mux);
             if (s_compat_complete_len != 0U && s_rx_acc_len > 0U && s_req_count < DAP_REQ_QUEUE_DEPTH) {
                 const int64_t elapsed = now_us - s_compat_complete_us;
@@ -593,6 +634,11 @@ static void dap_tx_task(void *arg)
                         flen = s_rx_acc_len;
                     }
                     if (flen > 0U) {
+                        if (flen >= 2U && s_rx_acc[0] == ID_DAP_Info && s_rx_acc[1] == DAP_ID_PACKET_SIZE) {
+                            s_size_locked = true;
+                            s_compat_host_mode = 0U;
+                            entered_setup = true;
+                        }
                         dap_pkt_item_t *slot = &s_req_ring[s_req_head];
                         slot->len = flen;
                         slot->gen = s_session_gen;
@@ -605,6 +651,9 @@ static void dap_tx_task(void *arg)
                 }
             }
             portEXIT_CRITICAL_SAFE(&s_usb_mux);
+            if (entered_setup) {
+                app_state_set_dap_state(APP_DAP_STATE_SETUP);
+            }
         }
 
         /* 1. Drain all ready wireless DAP responses and match by (seq, gen) */
@@ -743,6 +792,7 @@ static void dap_tx_task(void *arg)
                     sl->resp_ready = 0U;
                     sl->resp_len = 0U;
                     sl->retries = 0U;
+                    sl->is_queued = (i + 1U < batch_total) ? 1U : 0U;
                     s_req_tail = (uint8_t)((s_req_tail + 1U) & DAP_REQ_QUEUE_MASK);
                     s_req_count--;
                 }
@@ -815,6 +865,7 @@ static void dap_tx_task(void *arg)
             sl->resp_ready = 0U;
             sl->resp_len = 0U;
             sl->retries = 0U;
+            sl->is_queued = 0U;
             sl->sent_tick = xTaskGetTickCount();
             uint8_t seq = 0U;
             const esp_err_t sret = wl_dap_send_request(sl->req_data, sl->req_len, sl->gen, &seq);
@@ -854,7 +905,10 @@ static void dap_tx_task(void *arg)
                     } else {
                         sl->retries++;
                         sl->sent_tick = now;
-                        (void)wl_dap_resend_request(sl->req_data, sl->req_len, sl->seq, sl->gen);
+                        /* Preserve WL_FLAG_DAP_QUEUE on queued slots so RX hits s_dap_hist dedup
+                         * and resends cached responses if the original response frame was lost. */
+                        (void)wl_dap_resend_request(sl->req_data, sl->req_len,
+                                                    sl->seq, sl->gen, sl->is_queued != 0U);
                     }
                 } else {
                     const TickType_t rem = retry_ticks - elapsed;
@@ -867,6 +921,16 @@ static void dap_tx_task(void *arg)
             min_wait = 1;
         }
 
+        /* Self-healing USB EP re-arm check only when configured */
+        if (s_configured && !s_stopping &&
+            ((s_out_idle && s_req_count < DAP_REQ_QUEUE_DEPTH) ||
+             (s_in_idle && (s_in_zlp_pending || s_resp_count > 0U)))) {
+            portENTER_CRITICAL_SAFE(&s_usb_mux);
+            start_out_if_ready();
+            start_in_if_ready();
+            portEXIT_CRITICAL_SAFE(&s_usb_mux);
+        }
+
         if (!did_work) {
             (void)ulTaskNotifyTake(pdTRUE, min_wait ? min_wait : 1);
         }
@@ -875,6 +939,23 @@ static void dap_tx_task(void *arg)
 
 esp_err_t usb_dap_mode_start(uint16_t packet_size, bool compat)
 {
+    if (!s_req_ring) {
+        s_req_ring = calloc(DAP_REQ_QUEUE_DEPTH, sizeof(dap_pkt_item_t));
+    }
+    if (!s_resp_ring) {
+        s_resp_ring = calloc(DAP_REQ_QUEUE_DEPTH, sizeof(dap_pkt_item_t));
+    }
+    if (!s_inflight) {
+        s_inflight = calloc(DAP_INFLIGHT_SLOTS, sizeof(dap_inflight_slot_t));
+    }
+    if (!s_req_ring || !s_resp_ring || !s_inflight) {
+        free(s_req_ring);  s_req_ring = NULL;
+        free(s_resp_ring); s_resp_ring = NULL;
+        free(s_inflight);  s_inflight = NULL;
+        ESP_LOGE(TAG, "Failed to allocate DAP ring buffers");
+        return ESP_ERR_NO_MEM;
+    }
+
     uint8_t mac[6] = {0};
     wl_get_local_mac(mac);
     snprintf(s_serial_str, sizeof(s_serial_str), "%02X%02X%02X%02X%02X%02X",

@@ -32,8 +32,8 @@ _Static_assert(RX_PIN_JTAG_TRST >= 32 && RX_PIN_JTAG_TRST <= 48, "TRST must be b
 #define DAP_MASK_TMS     (1U << (RX_PIN_JTAG_TMS - 32))
 #define DAP_MASK_TRST    (1U << (RX_PIN_JTAG_TRST - 32))
 
-extern uint32_t g_dap_half_period_cycles;
-extern bool g_dap_fast_clock;
+extern volatile uint32_t g_dap_half_period_cycles;
+extern volatile bool g_dap_fast_clock;
 
 void dap_gpio_init(void);
 void dap_gpio_setup_swd(void);

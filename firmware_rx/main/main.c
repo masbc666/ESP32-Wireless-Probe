@@ -4,7 +4,9 @@
 #include "dap_gpio.h"
 #include "dap_protocol.h"
 #include "driver/uart.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "probe_types.h"
@@ -15,6 +17,7 @@ static const char *TAG = "rx_main";
 
 static volatile probe_mode_t s_mode = PROBE_MODE_DAP;
 static volatile bool s_mode_dirty;
+static volatile bool s_dap_mode_dirty;
 static volatile bool s_dap_fast_clk = true;
 static volatile bool s_clk_dirty;
 static volatile uint16_t s_dap_pkt_size = DAP_PACKET_SIZE;
@@ -34,6 +37,12 @@ static void on_sys_mode(probe_mode_t mode)
     if (mode != s_mode) {
         s_mode = mode;
         s_mode_dirty = true;
+        s_dap_mode_dirty = true;
+        if (mode == PROBE_MODE_USB_ISP) {
+            /* Wake/abort any long-running Core 1 SWJ_Pins/Transfer promptly;
+             * actual port disable & GPIO reconfiguration still run serialized on Core 1. */
+            dap_protocol_abort_transfer();
+        }
     }
     if (s_hb_task) {
         xTaskNotifyGive(s_hb_task);
@@ -69,6 +78,27 @@ static void on_queued_resp_cb(const uint8_t *resp, uint16_t resp_len,
     (void)wl_dap_send_response(resp, resp_len, seq, gen);
 }
 
+static void dap_apply_pending_cfg(void)
+{
+    if (s_dap_mode_dirty) {
+        s_dap_mode_dirty = false;
+        if (s_mode == PROBE_MODE_USB_ISP) {
+            dap_protocol_disable_port();
+        } else {
+            dap_protocol_clear_abort();
+        }
+    }
+    if (s_clk_dirty) {
+        s_clk_dirty = false;
+        dap_gpio_set_fast_mode(s_dap_fast_clk);
+        ESP_LOGI(TAG, "DAP clock mode -> %s", s_dap_fast_clk ? "HIGH-SPEED" : "LOW-SPEED");
+    }
+    if (s_pkt_size_dirty) {
+        s_pkt_size_dirty = false;
+        dap_protocol_set_info(NULL, s_dap_pkt_size);
+    }
+}
+
 static void dap_rx_task(void *arg)
 {
     (void)arg;
@@ -76,13 +106,15 @@ static void dap_rx_task(void *arg)
     static uint8_t resp[DAP_PACKET_SIZE];
 
     for (;;) {
+        dap_apply_pending_cfg();
         uint16_t req_len = sizeof(req);
         uint8_t seq = 0;
         uint8_t gen = 0;
         bool is_queued = false;
-        if (wl_dap_recv_request(req, &req_len, &seq, &gen, &is_queued, portMAX_DELAY) != ESP_OK) {
+        if (wl_dap_recv_request(req, &req_len, &seq, &gen, &is_queued, pdMS_TO_TICKS(50)) != ESP_OK) {
             continue;
         }
+        dap_apply_pending_cfg();
         if (req_len == 0U) {
             continue;
         }
@@ -138,14 +170,16 @@ static void console_cmd_task(void *arg)
                 usb_host_bridge_get_target_info(&info);
                 wl_stats_t ws;
                 wl_get_stats(&ws);
-                ESP_LOGI(TAG, "[CMD] mode=%s clk=%s rate=%u loopback=%d tgt=%s(%04X:%04X) tx_ok=%lu retry=%lu fail=%lu rx_ok=%lu crc=%lu dup=%lu",
+                ESP_LOGI(TAG, "[CMD] mode=%s clk=%s rate=%u loopback=%d tgt=%s(%04X:%04X) tx_ok=%lu retry=%lu fail=%lu rx_ok=%lu crc=%lu dup=%lu heap=%lu min=%lu",
                          s_mode == PROBE_MODE_DAP ? "DAP" : "ISP",
                          dap_gpio_get_fast_mode() ? "HI" : "LO",
                          (unsigned)wl_get_rate_tier(),
                          usb_host_bridge_is_loopback() ? 1 : 0,
                          info.label, info.vid, info.pid,
                          (unsigned long)ws.tx_ok, (unsigned long)ws.tx_retry, (unsigned long)ws.tx_fail,
-                         (unsigned long)ws.rx_ok, (unsigned long)ws.rx_crc_err, (unsigned long)ws.rx_drop_dup);
+                         (unsigned long)ws.rx_ok, (unsigned long)ws.rx_crc_err, (unsigned long)ws.rx_drop_dup,
+                         (unsigned long)esp_get_free_heap_size(),
+                         (unsigned long)esp_get_minimum_free_heap_size());
             }
         } else if (pos < sizeof(line) - 1) {
             line[pos++] = (char)ch;
@@ -161,23 +195,12 @@ static void heartbeat_task(void *arg)
         if (s_mode_dirty) {
             s_mode_dirty = false;
             if (s_mode == PROBE_MODE_USB_ISP) {
-                dap_protocol_disable_port();
                 usb_host_bridge_set_enabled(true);
                 ESP_LOGI(TAG, "Switched to mode: USB_ISP");
             } else {
                 usb_host_bridge_set_enabled(false);
-                dap_protocol_clear_abort();
                 ESP_LOGI(TAG, "Switched to mode: DAP/JTAG");
             }
-        }
-        if (s_clk_dirty) {
-            s_clk_dirty = false;
-            dap_gpio_set_fast_mode(s_dap_fast_clk);
-            ESP_LOGI(TAG, "DAP clock mode -> %s", s_dap_fast_clk ? "HIGH-SPEED" : "LOW-SPEED");
-        }
-        if (s_pkt_size_dirty) {
-            s_pkt_size_dirty = false;
-            dap_protocol_set_info(NULL, s_dap_pkt_size);
         }
         probe_usb_target_info_t info;
         usb_host_bridge_get_target_info(&info);

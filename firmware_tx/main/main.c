@@ -4,6 +4,7 @@
 #include "app_state.h"
 #include "display_i80.h"
 #include "driver/uart.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
@@ -87,14 +88,17 @@ static void console_cmd_task(void *arg)
             } else if (strcmp(line, "STATUS") == 0) {
                 app_state_snapshot_t st;
                 app_state_get(&st);
-                ESP_LOGI(TAG, "[CMD] mode=%s clk=%s rate=%u link=%d rssi=%d flip=%d tgt=%s(%04X:%04X) baud=%lu dtr=%d rts=%d tx=%lu rx=%lu",
+                ESP_LOGI(TAG, "[CMD] mode=%s clk=%s rate=%u link=%d rssi=%d flip=%d tgt=%s(%04X:%04X) baud=%lu dtr=%d rts=%d tx=%lu rx=%lu heap=%lu min=%lu blk=%lu",
                          st.mode == PROBE_MODE_DAP ? "DAP" : "ISP",
                          st.dap_fast_clk ? "HI" : "LO",
                          (unsigned)wl_get_rate_tier(),
                          st.link_online ? 1 : 0, (int)st.rssi, st.lcd_flipped ? 1 : 0,
                          st.target.label, st.target.vid, st.target.pid,
                          (unsigned long)st.baud_rate, st.dtr ? 1 : 0, st.rts ? 1 : 0,
-                         (unsigned long)st.tx_bytes, (unsigned long)st.rx_bytes);
+                         (unsigned long)st.tx_bytes, (unsigned long)st.rx_bytes,
+                         (unsigned long)esp_get_free_heap_size(),
+                         (unsigned long)esp_get_minimum_free_heap_size(),
+                         (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
             }
         } else if (pos < sizeof(line) - 1) {
             line[pos++] = (char)ch;

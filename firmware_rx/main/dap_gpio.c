@@ -7,34 +7,22 @@
 
 static const char *TAG = "dap_gpio";
 
-uint32_t g_dap_half_period_cycles = 120U;
-bool g_dap_fast_clock = false;
+volatile uint32_t g_dap_half_period_cycles = 120U;
+volatile bool g_dap_fast_clock = false;
 static bool s_fast_mode_enabled = true;
 static uint32_t s_last_clock_hz = DAP_DEFAULT_SWJ_CLOCK_HZ;
 
 static void cfg_output(gpio_num_t pin, int level)
 {
-    gpio_config_t cfg = {
-        .pin_bit_mask = BIT64(pin),
-        .mode = GPIO_MODE_INPUT_OUTPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    gpio_config(&cfg);
     gpio_set_level(pin, level);
+    gpio_set_pull_mode(pin, GPIO_FLOATING);
+    gpio_set_direction(pin, GPIO_MODE_INPUT_OUTPUT);
 }
 
 static void cfg_input(gpio_num_t pin, bool pull_up)
 {
-    gpio_config_t cfg = {
-        .pin_bit_mask = BIT64(pin),
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = pull_up ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    gpio_config(&cfg);
+    gpio_set_direction(pin, GPIO_MODE_INPUT);
+    gpio_set_pull_mode(pin, pull_up ? GPIO_PULLUP_ONLY : GPIO_FLOATING);
 }
 
 void dap_gpio_set_clock(uint32_t clock_hz)

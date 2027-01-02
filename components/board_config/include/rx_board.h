@@ -2,8 +2,7 @@
 /*
  * Receiver Hardware Pinout (Single Source of Truth)
  * Schematic: hardware/接收机SCH_Schematic2_2026-12-28.pdf
- * Verified Chip: ESP32-S3 (QFN56 v0.2), 8MB Embedded Flash (Quad), NO PSRAM
- * Verified STA MAC: B4:3A:45:BA:22:C4 (COM5)
+ * Target Chip: ESP32-S3 (QFN56), 8MB Embedded Quad Flash, NO PSRAM
  */
 
 /* Console UART0 (CH343P via USB1 Type-C) */

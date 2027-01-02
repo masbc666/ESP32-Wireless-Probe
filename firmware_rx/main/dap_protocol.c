@@ -294,11 +294,32 @@ static uint16_t cmd_swd_sequence(const uint8_t *req, uint16_t req_len, uint8_t *
         resp[1] = DAP_ERROR;
         return 2U;
     }
+    uint16_t total_in = 2U;
+    for (uint8_t i = 0U; i < req[1] && total_in < req_len; i++) {
+        const uint8_t info = req[total_in++];
+        uint32_t bits = info & SWD_SEQUENCE_CLK;
+        if (bits == 0U) {
+            bits = 64U;
+        }
+        const uint16_t bytes = (uint16_t)((bits + 7U) / 8U);
+        if ((info & SWD_SEQUENCE_DIN) == 0U) {
+            if ((uint32_t)(total_in + bytes) > req_len) {
+                total_in = req_len;
+                break;
+            }
+            total_in = (uint16_t)(total_in + bytes);
+        }
+    }
+
     uint16_t in = 2U;
     uint16_t out = 2U;
     uint8_t count = req[1];
     resp[0] = ID_DAP_SWD_Sequence;
     resp[1] = (s_active_port == DAP_PORT_SWD) ? DAP_OK : DAP_ERROR;
+    if (s_active_port != DAP_PORT_SWD) {
+        *consumed = total_in;
+        return 2U;
+    }
 
     while ((count-- != 0U) && in < req_len && out < resp_cap) {
         const uint8_t info = req[in++];
@@ -323,7 +344,7 @@ static uint16_t cmd_swd_sequence(const uint8_t *req, uint16_t req_len, uint8_t *
     }
     dap_swdio_out_en();
     dap_swdio_set();
-    *consumed = in;
+    *consumed = total_in;
     return out;
 }
 
@@ -339,13 +360,28 @@ static uint16_t cmd_jtag_sequence(const uint8_t *req, uint16_t req_len, uint8_t 
         resp[1] = DAP_ERROR;
         return 2U;
     }
+    uint16_t total_in = 2U;
+    for (uint8_t i = 0U; i < req[1] && total_in < req_len; i++) {
+        const uint8_t info = req[total_in++];
+        uint32_t bits = info & JTAG_SEQUENCE_TCK;
+        if (bits == 0U) {
+            bits = 64U;
+        }
+        const uint16_t bytes = (uint16_t)((bits + 7U) / 8U);
+        if ((uint32_t)(total_in + bytes) > req_len) {
+            total_in = req_len;
+            break;
+        }
+        total_in = (uint16_t)(total_in + bytes);
+    }
+
     uint16_t in = 2U;
     uint16_t out = 2U;
     uint8_t count = req[1];
     resp[0] = ID_DAP_JTAG_Sequence;
     resp[1] = (s_active_port == DAP_PORT_JTAG) ? DAP_OK : DAP_ERROR;
     if (s_active_port != DAP_PORT_JTAG) {
-        *consumed = req_len;
+        *consumed = total_in;
         return 2U;
     }
     s_jcfg.cur_ir = 0xFFU; /* Raw sequence may change IR */
@@ -371,7 +407,7 @@ static uint16_t cmd_jtag_sequence(const uint8_t *req, uint16_t req_len, uint8_t 
         }
         in = (uint16_t)(in + bytes);
     }
-    *consumed = in;
+    *consumed = total_in;
     return out;
 }
 
@@ -448,11 +484,27 @@ static uint16_t cmd_transfer(const uint8_t *req, uint16_t req_len, uint8_t *resp
     uint8_t resp_cnt = 0;
     uint8_t resp_val = 0;
 
+    /* Precompute full command input length so early abort/error never misaligns ExecuteCommands */
+    uint16_t total_in = 3U;
+    {
+        uint8_t scan_cnt = req_cnt;
+        while ((scan_cnt-- != 0U) && total_in < req_len) {
+            const uint8_t srv = req[total_in++];
+            if (((srv & DAP_TRANSFER_RnW) == 0U) || ((srv & DAP_TRANSFER_MATCH_VALUE) != 0U)) {
+                if ((uint32_t)(total_in + 4U) > req_len) {
+                    total_in = req_len;
+                    break;
+                }
+                total_in = (uint16_t)(total_in + 4U);
+            }
+        }
+    }
+
     resp[0] = ID_DAP_Transfer;
     if (s_active_port == DAP_PORT_DISABLED) {
         resp[1] = 0U;
         resp[2] = 0U;
-        *consumed = 3U;
+        *consumed = total_in;
         return 3U;
     }
 
@@ -562,7 +614,7 @@ static uint16_t cmd_transfer(const uint8_t *req, uint16_t req_len, uint8_t *resp
 
     resp[1] = resp_cnt;
     resp[2] = resp_val;
-    *consumed = in;
+    *consumed = total_in;
     return out;
 }
 
@@ -591,12 +643,18 @@ static uint16_t cmd_transfer_block(const uint8_t *req, uint16_t req_len, uint8_t
     uint16_t resp_cnt = 0;
     uint8_t resp_val = 0;
 
+    uint16_t total_in = 5U;
+    if ((rv & DAP_TRANSFER_RnW) == 0U) {
+        const uint32_t wbytes = (uint32_t)req_cnt * 4U;
+        total_in = ((uint32_t)(5U + wbytes) > req_len) ? req_len : (uint16_t)(5U + wbytes);
+    }
+
     resp[0] = ID_DAP_TransferBlock;
     if (s_active_port == DAP_PORT_DISABLED) {
         resp[1] = 0U;
         resp[2] = 0U;
         resp[3] = 0U;
-        *consumed = 5U;
+        *consumed = total_in;
         return 4U;
     }
 
@@ -659,7 +717,7 @@ static uint16_t cmd_transfer_block(const uint8_t *req, uint16_t req_len, uint8_t
     resp[1] = (uint8_t)(resp_cnt & 0xFFU);
     resp[2] = (uint8_t)((resp_cnt >> 8) & 0xFFU);
     resp[3] = resp_val;
-    *consumed = in;
+    *consumed = total_in;
     return out;
 }
 

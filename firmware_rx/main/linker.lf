@@ -1,0 +1,12 @@
+[mapping:rx_hot_main]
+archive: libmain.a
+entries:
+    dap_protocol (noflash_text)
+    dap_swd (noflash_text)
+    dap_jtag (noflash_text)
+    usb_host_bridge (noflash_text)
+
+[mapping:rx_hot_wireless_link]
+archive: libwireless_link.a
+entries:
+    wireless_link (noflash_text)

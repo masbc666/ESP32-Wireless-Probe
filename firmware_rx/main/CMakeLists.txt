@@ -19,4 +19,5 @@ idf_component_register(
         usb_host_ch34x_vcp
         usb_host_cp210x_vcp
         usb_host_ftdi_vcp
+    LDFRAGMENTS "linker.lf"
 )

@@ -1,0 +1,4 @@
+[mapping:wireless_link_iram]
+archive: libwireless_link.a
+entries:
+    wl_frame (noflash_text)

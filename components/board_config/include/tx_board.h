@@ -2,8 +2,7 @@
 /*
  * Transmitter Hardware Pinout (Single Source of Truth)
  * Schematic: hardware/发射机SCH_Schematic1_2026-12-28.pdf
- * Verified Chip: ESP32-S3 (QFN56 v0.2), 8MB Embedded Flash (Quad), NO PSRAM
- * Verified STA MAC: B4:3A:45:34:22:90 (COM6)
+ * Target Chip: ESP32-S3 (QFN56), 8MB Embedded Quad Flash, NO PSRAM
  */
 
 /* Console UART0 (CH343P via CH334F Hub Port 1) */

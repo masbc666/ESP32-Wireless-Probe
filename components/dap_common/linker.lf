@@ -1,0 +1,4 @@
+[mapping:dap_common_iram]
+archive: libdap_common.a
+entries:
+    dap_measure (noflash_text)

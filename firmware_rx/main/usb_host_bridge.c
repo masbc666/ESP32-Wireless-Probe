@@ -77,6 +77,7 @@ static StreamBufferHandle_t s_downlink_sb; /* TX -> Wireless -> Target USB */
 static volatile bool s_dl_drain_req;
 static volatile bool s_ul_drain_req;
 static volatile bool s_apply_settings_req;
+static volatile bool s_low_credit_latched;
 static QueueHandle_t s_new_dev_q;
 static QueueHandle_t s_ctrl_q;
 
@@ -158,8 +159,14 @@ bool usb_host_bridge_on_downlink_data(const uint8_t *data, uint16_t len, uint8_t
             (void)xStreamBufferSend(s_downlink_sb, data, len, 0);
         }
     }
+    const uint8_t cur_credits = compute_credits();
+    if (!accepted || cur_credits <= 3U) {
+        portENTER_CRITICAL_SAFE(&s_info_mux);
+        s_low_credit_latched = true;
+        portEXIT_CRITICAL_SAFE(&s_info_mux);
+    }
     if (credits_out) {
-        *credits_out = compute_credits();
+        *credits_out = cur_credits;
     }
     return accepted;
 }
@@ -190,8 +197,17 @@ static bool cdc_rx_cb(const uint8_t *data, size_t data_len, void *user_arg)
     if (gen != s_open_gen || !s_enabled || !s_uplink_sb || data_len == 0U) {
         return true;
     }
-    const size_t written = xStreamBufferSend(s_uplink_sb, data, data_len, 0);
-    return (written == data_len);
+    const size_t avail = xStreamBufferSpacesAvailable(s_uplink_sb);
+    if (avail >= data_len) {
+        (void)xStreamBufferSend(s_uplink_sb, data, data_len, 0);
+    } else if (avail > 0U) {
+        (void)xStreamBufferSend(s_uplink_sb, data, avail, 0);
+        ESP_LOGW(TAG, "Uplink SB full: dropped %u/%u B", (unsigned)(data_len - avail), (unsigned)data_len);
+    } else {
+        ESP_LOGW(TAG, "Uplink SB full: dropped %u B", (unsigned)data_len);
+    }
+    /* Always return true so ESP-IDF cdc_acm_host keeps full IN transfer buffer size */
+    return true;
 }
 
 static void cdc_event_cb(const cdc_acm_host_dev_event_data_t *event, void *user_ctx)
@@ -418,6 +434,57 @@ static void try_open_device(const new_dev_evt_t *evt)
     }
 }
 
+static uint32_t calc_tx_timeout_ms(size_t bytes)
+{
+    /* Use currently active hardware baud rate so draining old bytes before a baud change
+     * computes the timeout against the outgoing (old) baud rate, not the newly requested one. */
+    uint32_t baud = s_applied_lc_valid ? s_applied_lc.baud_rate : s_cached_lc.baud_rate;
+    if (baud < 300U) {
+        baud = 115200U;
+    }
+    uint32_t ms = (uint32_t)(((uint64_t)bytes * 10000ULL) / (uint64_t)baud) + 250U;
+    if (ms > 4000U) {
+        ms = 4000U;
+    }
+    return ms;
+}
+
+static void drain_downlink_barrier(void)
+{
+    if (!s_dev_hdl || !s_enabled || !s_downlink_sb) {
+        return;
+    }
+    uint8_t tmp[256];
+    size_t n;
+    while ((n = xStreamBufferReceive(s_downlink_sb, tmp, sizeof(tmp), 0)) > 0U) {
+        const esp_err_t tx_err = cdc_acm_host_data_tx_blocking(s_dev_hdl, tmp, n, calc_tx_timeout_ms(n));
+        if (tx_err != ESP_OK) {
+            ESP_LOGW(TAG, "barrier tx failed: %s", esp_err_to_name(tx_err));
+            break;
+        }
+    }
+}
+
+static void maybe_send_credit_update(void)
+{
+    bool should_try = false;
+    portENTER_CRITICAL_SAFE(&s_info_mux);
+    if (s_low_credit_latched) {
+        should_try = true;
+        s_low_credit_latched = false;
+    }
+    portEXIT_CRITICAL_SAFE(&s_info_mux);
+    if (!should_try) {
+        return;
+    }
+    const uint8_t c = compute_credits();
+    if (c < 6U || wl_sys_send_credit_update(c) != ESP_OK || compute_credits() <= 3U) {
+        portENTER_CRITICAL_SAFE(&s_info_mux);
+        s_low_credit_latched = true;
+        portEXIT_CRITICAL_SAFE(&s_info_mux);
+    }
+}
+
 static void handle_ctrl_evt(const ctrl_evt_t *evt)
 {
     if (evt->cmd == WL_CDC_CTRL_LINE_CODING && evt->len >= sizeof(probe_line_coding_t)) {
@@ -433,14 +500,7 @@ static void handle_ctrl_evt(const ctrl_evt_t *evt)
                  s_cached_lc.parity, s_cached_lc.data_bits);
         if (s_dev_hdl && s_enabled) {
             /* Drain pending downlink bytes BEFORE changing baud rate (barrier semantics) */
-            uint8_t tmp[256];
-            size_t n;
-            while ((n = xStreamBufferReceive(s_downlink_sb, tmp, sizeof(tmp), 0)) > 0) {
-                const esp_err_t tx_err = cdc_acm_host_data_tx_blocking(s_dev_hdl, tmp, n, 200);
-                if (tx_err != ESP_OK) {
-                    ESP_LOGW(TAG, "barrier tx failed: %s", esp_err_to_name(tx_err));
-                }
-            }
+            drain_downlink_barrier();
             cdc_acm_line_coding_t lc = {
                 .dwDTERate = s_cached_lc.baud_rate,
                 .bCharFormat = s_cached_lc.stop_bits,
@@ -467,6 +527,7 @@ static void handle_ctrl_evt(const ctrl_evt_t *evt)
         ESP_LOGI(TAG, "[CDC_RX_CTRL] LINE_STATE dtr=%u rts=%u",
                  s_cached_ls.dtr, s_cached_ls.rts);
         if (s_dev_hdl && s_enabled) {
+            drain_downlink_barrier();
             const esp_err_t err = cdc_acm_host_set_control_line_state(
                 s_dev_hdl, s_cached_ls.dtr != 0U, s_cached_ls.rts != 0U);
             if (err != ESP_OK) {
@@ -481,6 +542,7 @@ static void handle_ctrl_evt(const ctrl_evt_t *evt)
         const uint16_t dur = (uint16_t)evt->payload[0] | ((uint16_t)evt->payload[1] << 8);
         ESP_LOGI(TAG, "[CDC_RX_CTRL] SEND_BREAK ms=%u", dur);
         if (s_dev_hdl && s_enabled) {
+            drain_downlink_barrier();
             const esp_err_t err = cdc_acm_host_send_break(s_dev_hdl, dur ? dur : 100);
             if (err != ESP_OK) {
                 ESP_LOGW(TAG, "send_break(%u) failed: %s", dur, esp_err_to_name(err));
@@ -507,7 +569,6 @@ static void bridge_downlink_task(void *arg)
     static uint8_t buf[BRIDGE_CHUNK_SIZE];
     new_dev_evt_t dev_evt;
     ctrl_evt_t ctrl_evt;
-    uint8_t last_credits = 255U;
 
     for (;;) {
         if (s_dl_drain_req) {
@@ -534,7 +595,7 @@ static void bridge_downlink_task(void *arg)
         const size_t n = xStreamBufferReceive(s_downlink_sb, buf, sizeof(buf), pdMS_TO_TICKS(10));
         if (n > 0U && s_enabled) {
             if (s_dev_hdl) {
-                const esp_err_t tx_err = cdc_acm_host_data_tx_blocking(s_dev_hdl, buf, n, 250);
+                const esp_err_t tx_err = cdc_acm_host_data_tx_blocking(s_dev_hdl, buf, n, calc_tx_timeout_ms(n));
                 if (tx_err != ESP_OK) {
                     ESP_LOGW(TAG, "downlink tx(%u) failed: %s", (unsigned)n, esp_err_to_name(tx_err));
                 }
@@ -546,11 +607,9 @@ static void bridge_downlink_task(void *arg)
                     sent += w;
                 }
             }
-            const uint8_t c = compute_credits();
-            if (last_credits <= 3U && c >= 6U) {
-                (void)wl_sys_send_credit_update(c);
-            }
-            last_credits = c;
+            maybe_send_credit_update();
+        } else if (s_enabled) {
+            maybe_send_credit_update();
         }
     }
 }

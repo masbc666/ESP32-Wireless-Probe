@@ -1,0 +1,10 @@
+[mapping:tx_hot_main]
+archive: libmain.a
+entries:
+    usb_dap_mode (noflash_text)
+    usb_cdc_mode (noflash_text)
+
+[mapping:tx_hot_cherryusb]
+archive: libcherry-embedded__cherryusb.a
+entries:
+    usb_dc_dwc2 (noflash_text)

@@ -28,8 +28,6 @@ static const char *TAG = "ui";
 
 static lv_display_t *s_disp;
 static SemaphoreHandle_t s_flush_sem;
-static volatile uint32_t s_done_cnt;
-static volatile uint32_t s_flush_cnt;
 static volatile bool s_force_redraw;
 static volatile bool s_flip_req;
 
@@ -56,26 +54,21 @@ static void lv_tick_cb(void *arg)
     lv_tick_inc(LVGL_TICK_MS);
 }
 
-/* ISR context — NO logging here, only atomic count + semaphore + flush_ready */
+/* ISR context: signal DMA completion only; LVGL 9.6 wait_for_flushing() clears disp->flushing. */
 static bool on_color_trans_done(esp_lcd_panel_io_handle_t io,
                                 esp_lcd_panel_io_event_data_t *edata,
                                 void *user_ctx)
 {
     (void)io;
     (void)edata;
-    lv_display_t *disp = (lv_display_t *)user_ctx;
-    s_done_cnt++;
+    (void)user_ctx;
     BaseType_t hp = pdFALSE;
     if (s_flush_sem) {
         xSemaphoreGiveFromISR(s_flush_sem, &hp);
     }
-    if (disp) {
-        lv_display_flush_ready(disp);
-    }
     return hp == pdTRUE;
 }
 
-/* Wait for DMA flush completion */
 static void flush_wait_cb(lv_display_t *disp)
 {
     (void)disp;
@@ -86,11 +79,17 @@ static void flush_wait_cb(lv_display_t *disp)
 
 static void lv_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 {
-    s_flush_cnt++;
+    (void)disp;
     esp_lcd_panel_handle_t panel = display_i80_panel();
     if (!panel) {
-        lv_display_flush_ready(disp);
+        if (s_flush_sem) {
+            xSemaphoreGive(s_flush_sem);
+        }
         return;
+    }
+    /* Drain any stale completion token so flush_wait_cb strictly waits for THIS transfer */
+    if (s_flush_sem) {
+        (void)xSemaphoreTake(s_flush_sem, 0);
     }
     const esp_err_t err = esp_lcd_panel_draw_bitmap(panel,
                                                     area->x1, area->y1,
@@ -98,7 +97,9 @@ static void lv_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_m
                                                     px_map);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "draw_bitmap failed: %s", esp_err_to_name(err));
-        lv_display_flush_ready(disp);
+        if (s_flush_sem) {
+            xSemaphoreGive(s_flush_sem);
+        }
     }
 }
 
@@ -155,7 +156,7 @@ static void style_card(lv_obj_t *obj, uint32_t bg, uint32_t border)
 static void style_btn_pressed(lv_obj_t *btn, uint32_t pressed_bg)
 {
     lv_obj_set_style_bg_color(btn, lv_color_hex(pressed_bg), LV_PART_MAIN | LV_STATE_PRESSED);
-    lv_obj_set_style_transform_scale(btn, 248, LV_PART_MAIN | LV_STATE_PRESSED);
+    lv_obj_set_style_border_color(btn, lv_color_hex(0xF8FAFC), LV_PART_MAIN | LV_STATE_PRESSED);
 }
 
 static void on_flip_clicked(lv_event_t *e)
@@ -217,90 +218,125 @@ static void on_spd_clicked(lv_event_t *e)
 static void refresh_status_cb(lv_timer_t *t)
 {
     (void)t;
+    static app_state_snapshot_t s_prev;
+    static bool s_has_prev;
+
     app_state_snapshot_t st;
     app_state_get(&st);
 
-    char link_buf[32];
-    if (st.link_online) {
-        snprintf(link_buf, sizeof(link_buf), "LINK %ddBm", (int)st.rssi);
-        lv_obj_set_style_text_color(s_link_label, lv_color_hex(0x4ADE80), LV_PART_MAIN);
-    } else {
-        snprintf(link_buf, sizeof(link_buf), "OFFLINE");
-        lv_obj_set_style_text_color(s_link_label, lv_color_hex(0xF87171), LV_PART_MAIN);
+    /* Only touch LVGL styles/labels when values actually change to avoid 10Hz full-screen redraws */
+    if (!s_has_prev || st.link_online != s_prev.link_online ||
+        (st.link_online && st.rssi != s_prev.rssi)) {
+        char link_buf[32];
+        if (st.link_online) {
+            snprintf(link_buf, sizeof(link_buf), "LINK %ddBm", (int)st.rssi);
+            lv_obj_set_style_text_color(s_link_label, lv_color_hex(0x4ADE80), LV_PART_MAIN);
+        } else {
+            snprintf(link_buf, sizeof(link_buf), "OFFLINE");
+            lv_obj_set_style_text_color(s_link_label, lv_color_hex(0xF87171), LV_PART_MAIN);
+        }
+        lv_label_set_text(s_link_label, link_buf);
     }
-    lv_label_set_text(s_link_label, link_buf);
 
     if (st.switching_mode) {
-        lv_label_set_text(s_mode_label, "REBOOTING...");
-        style_card(s_mode_btn, 0x3F2E10, 0xF59E0B);
+        if (!s_has_prev || !s_prev.switching_mode) {
+            lv_label_set_text(s_mode_label, "REBOOTING...");
+            style_card(s_mode_btn, 0x3F2E10, 0xF59E0B);
+        }
+        s_prev = st;
+        s_has_prev = true;
         return;
     }
 
+    const bool mode_changed = !s_has_prev || (st.mode != s_prev.mode) || s_prev.switching_mode;
     if (st.mode == PROBE_MODE_DAP) {
-        style_card(s_mode_btn, 0x132A46, 0x38BDF8);
-        lv_label_set_text(s_mode_label, "DAP / JTAG");
-        lv_obj_set_hidden(s_pkt_btn, false);
-        lv_obj_set_hidden(s_spd_btn, false);
-        lv_obj_set_hidden(s_state_box, false);
-        lv_obj_set_hidden(s_isp_card, true);
-
-        char pbuf[24];
-        snprintf(pbuf, sizeof(pbuf), st.dap_compat ? "%uB-C" : "PKT %uB",
-                 (unsigned)st.dap_packet_size);
-        lv_label_set_text(s_pkt_label, pbuf);
-
-        if (st.dap_fast_clk) {
-            style_card(s_spd_btn, 0x10333B, 0x22D3EE);
-            lv_label_set_text(s_spd_label, "SPD: HI");
-            lv_obj_set_style_text_color(s_spd_label, lv_color_hex(0xA5F3FC), LV_PART_MAIN);
-        } else {
-            style_card(s_spd_btn, 0x332410, 0xF59E0B);
-            lv_label_set_text(s_spd_label, "SPD: LO");
-            lv_obj_set_style_text_color(s_spd_label, lv_color_hex(0xFDE68A), LV_PART_MAIN);
+        if (mode_changed) {
+            style_card(s_mode_btn, 0x132A46, 0x38BDF8);
+            lv_label_set_text(s_mode_label, "DAP / JTAG");
+            lv_obj_set_hidden(s_pkt_btn, false);
+            lv_obj_set_hidden(s_spd_btn, false);
+            lv_obj_set_hidden(s_state_box, false);
+            lv_obj_set_hidden(s_isp_card, true);
         }
 
-        if (st.dap_state == APP_DAP_STATE_ACTIVE) {
-            style_card(s_state_box, 0x3B1618, 0xF87171);
-            lv_label_set_text(s_state_label, "ACTIVE");
-            lv_obj_set_style_text_color(s_state_label, lv_color_hex(0xFECACA), LV_PART_MAIN);
-        } else if (st.dap_state == APP_DAP_STATE_SETUP) {
-            style_card(s_state_box, 0x383211, 0xFACC15);
-            lv_label_set_text(s_state_label, "SETUP");
-            lv_obj_set_style_text_color(s_state_label, lv_color_hex(0xFEF08A), LV_PART_MAIN);
-        } else {
-            style_card(s_state_box, 0x122D1D, 0x4ADE80);
-            lv_label_set_text(s_state_label, "READY");
-            lv_obj_set_style_text_color(s_state_label, lv_color_hex(0xBBF7D0), LV_PART_MAIN);
+        if (mode_changed || st.dap_packet_size != s_prev.dap_packet_size ||
+            st.dap_compat != s_prev.dap_compat) {
+            char pbuf[24];
+            snprintf(pbuf, sizeof(pbuf), st.dap_compat ? "%uB-C" : "PKT %uB",
+                     (unsigned)st.dap_packet_size);
+            lv_label_set_text(s_pkt_label, pbuf);
+        }
+
+        if (mode_changed || st.dap_fast_clk != s_prev.dap_fast_clk) {
+            if (st.dap_fast_clk) {
+                style_card(s_spd_btn, 0x10333B, 0x22D3EE);
+                lv_label_set_text(s_spd_label, "SPD: HI");
+                lv_obj_set_style_text_color(s_spd_label, lv_color_hex(0xA5F3FC), LV_PART_MAIN);
+            } else {
+                style_card(s_spd_btn, 0x332410, 0xF59E0B);
+                lv_label_set_text(s_spd_label, "SPD: LO");
+                lv_obj_set_style_text_color(s_spd_label, lv_color_hex(0xFDE68A), LV_PART_MAIN);
+            }
+        }
+
+        if (mode_changed || st.dap_state != s_prev.dap_state) {
+            if (st.dap_state == APP_DAP_STATE_ACTIVE) {
+                style_card(s_state_box, 0x3B1618, 0xF87171);
+                lv_label_set_text(s_state_label, "ACTIVE");
+                lv_obj_set_style_text_color(s_state_label, lv_color_hex(0xFECACA), LV_PART_MAIN);
+            } else if (st.dap_state == APP_DAP_STATE_SETUP) {
+                style_card(s_state_box, 0x383211, 0xFACC15);
+                lv_label_set_text(s_state_label, "SETUP");
+                lv_obj_set_style_text_color(s_state_label, lv_color_hex(0xFEF08A), LV_PART_MAIN);
+            } else {
+                style_card(s_state_box, 0x122D1D, 0x4ADE80);
+                lv_label_set_text(s_state_label, "READY");
+                lv_obj_set_style_text_color(s_state_label, lv_color_hex(0xBBF7D0), LV_PART_MAIN);
+            }
         }
     } else {
-        style_card(s_mode_btn, 0x2E1A47, 0xA855F7);
-        lv_label_set_text(s_mode_label, "USB ISP");
-        lv_obj_set_hidden(s_pkt_btn, true);
-        lv_obj_set_hidden(s_spd_btn, true);
-        lv_obj_set_hidden(s_state_box, true);
-        lv_obj_set_hidden(s_isp_card, false);
-
-        char tbuf[44];
-        if (st.target.connected) {
-            snprintf(tbuf, sizeof(tbuf), "TGT: %s (%04X:%04X)",
-                     st.target.label, st.target.vid, st.target.pid);
-            lv_obj_set_style_text_color(s_tgt_label, lv_color_hex(0x4ADE80), LV_PART_MAIN);
-        } else {
-            snprintf(tbuf, sizeof(tbuf), "TGT: NO TARGET");
-            lv_obj_set_style_text_color(s_tgt_label, lv_color_hex(0x94A3B8), LV_PART_MAIN);
+        if (mode_changed) {
+            style_card(s_mode_btn, 0x2E1A47, 0xA855F7);
+            lv_label_set_text(s_mode_label, "USB ISP");
+            lv_obj_set_hidden(s_pkt_btn, true);
+            lv_obj_set_hidden(s_spd_btn, true);
+            lv_obj_set_hidden(s_state_box, true);
+            lv_obj_set_hidden(s_isp_card, false);
         }
-        lv_label_set_text(s_tgt_label, tbuf);
 
-        char bbuf[44];
-        snprintf(bbuf, sizeof(bbuf), "%lu bps   DTR:%d  RTS:%d",
-                 (unsigned long)st.baud_rate, st.dtr ? 1 : 0, st.rts ? 1 : 0);
-        lv_label_set_text(s_baud_label, bbuf);
+        if (mode_changed || st.target.connected != s_prev.target.connected ||
+            st.target.vid != s_prev.target.vid || st.target.pid != s_prev.target.pid ||
+            strncmp(st.target.label, s_prev.target.label, sizeof(st.target.label)) != 0) {
+            char tbuf[44];
+            if (st.target.connected) {
+                snprintf(tbuf, sizeof(tbuf), "TGT: %s (%04X:%04X)",
+                         st.target.label, st.target.vid, st.target.pid);
+                lv_obj_set_style_text_color(s_tgt_label, lv_color_hex(0x4ADE80), LV_PART_MAIN);
+            } else {
+                snprintf(tbuf, sizeof(tbuf), "TGT: NO TARGET");
+                lv_obj_set_style_text_color(s_tgt_label, lv_color_hex(0x94A3B8), LV_PART_MAIN);
+            }
+            lv_label_set_text(s_tgt_label, tbuf);
+        }
 
-        char cbuf[44];
-        snprintf(cbuf, sizeof(cbuf), "TX: %lu B    RX: %lu B",
-                 (unsigned long)st.tx_bytes, (unsigned long)st.rx_bytes);
-        lv_label_set_text(s_bytes_label, cbuf);
+        if (mode_changed || st.baud_rate != s_prev.baud_rate ||
+            st.dtr != s_prev.dtr || st.rts != s_prev.rts) {
+            char bbuf[44];
+            snprintf(bbuf, sizeof(bbuf), "%lu bps   DTR:%d  RTS:%d",
+                     (unsigned long)st.baud_rate, st.dtr ? 1 : 0, st.rts ? 1 : 0);
+            lv_label_set_text(s_baud_label, bbuf);
+        }
+
+        if (mode_changed || st.tx_bytes != s_prev.tx_bytes || st.rx_bytes != s_prev.rx_bytes) {
+            char cbuf[44];
+            snprintf(cbuf, sizeof(cbuf), "TX: %lu B    RX: %lu B",
+                     (unsigned long)st.tx_bytes, (unsigned long)st.rx_bytes);
+            lv_label_set_text(s_bytes_label, cbuf);
+        }
     }
+
+    s_prev = st;
+    s_has_prev = true;
 }
 
 static void build_widgets(void)
